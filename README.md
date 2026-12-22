@@ -150,6 +150,9 @@ What ModelLab does not promise:
   private repository.
 - 15 of the 16 checks only look at what the project's command line produces. The last one, `project-tests`,
   runs the project's own tests together with its code, so code written to deceive could fake that one.
+- Claude Code works slightly differently behind a gateway than when it talks to Anthropic directly. For example,
+  long tool inputs arrive in one piece instead of bit by bit. This is the same for every configuration, but it
+  can change the times a little.
 - Containers share the computer's kernel. They keep a coding agent in its place, but they are not made for
   running malware.
 - Costs are worked out from token counts and the price list. The invoice is what counts in the end.
