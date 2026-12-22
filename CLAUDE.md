@@ -63,5 +63,7 @@ hash, run the agent, collect its files, then `finish_trial` and `judge`.
 - Claude Code repeats a request after most errors, but not after a 402 with `x-should-retry: false`. That is why
   the gateway refuses calls this way.
 - `CLAUDE_CODE_EFFORT_LEVEL` overrides `--effort`. The gateway checks the effort that is really sent.
+- Dockerfiles have to build without buildx, which some Docker Engines lack: no `COPY --chmod`, no `RUN --mount`.
+  The Windows job in GitHub Actions has no buildx, so it notices.
 - When Claude Code's version changes, its requests can too. Rehearse before trusting a new version, and record new
   samples for `tests/samples` if its event stream has changed.

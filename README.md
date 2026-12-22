@@ -9,8 +9,8 @@ that the agent never saw. What an agent says about its own work is recorded, but
 
 **Status: first release.** One agent (Claude Code), one benchmark (a fix to PDF coordinate transformations)
 and one experiment (Low against Medium reasoning effort) work from end to end. The whole path has been tested
-with a script in the model's place. No paid run has been made yet, so nobody knows how hard the benchmark is
-for a real model, or what a real run costs. See [Roadmap](#roadmap).
+on Linux and on Windows, with a script in the model's place. No paid run has been made yet, so nobody knows how
+hard the benchmark is for a real model, or what a real run costs. See [Roadmap](#roadmap).
 
 ## What you need
 
@@ -265,6 +265,9 @@ Claude Code but without a real model, take about four minutes:
 ```powershell
 .venv\Scripts\python -m pytest -m docker
 ```
+
+GitHub runs all of them after every push, on Linux and on Windows. The Windows machine there has no Docker
+Desktop, but uses a Linux Docker Engine in WSL 2, as Docker Desktop does.
 
 [docs/decisions.md](docs/decisions.md) explains why ModelLab is built the way it is, and
 [benchmarks/pdf-rotation](benchmarks/pdf-rotation/README.md) describes the benchmark.
