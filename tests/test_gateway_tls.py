@@ -7,7 +7,7 @@ import subprocess
 import threading
 
 import pytest
-from test_gateway import Client, FakeApi
+from test_gateway import Client, FakeApi, check_that_it_was_cut, finish_during_a_call
 
 openssl = shutil.which("openssl")
 pytestmark = pytest.mark.skipif(not openssl, reason="needs openssl to make a certificate")
@@ -84,6 +84,12 @@ def test_a_company_certificate_can_be_added(secure_api, certificate):
     response, _ = client.post()
     assert response.status == 200
     assert client.account()["calls"][0]["outcome"] == "complete"
+
+
+@pytest.mark.parametrize("answering", [True, False])
+def test_calls_in_flight_are_cut_here_too(secure_api, certificate, answering):
+    client = Client(secure_api, ca_pem=certificate[0].read_text())
+    check_that_it_was_cut(finish_during_a_call(secure_api, client, answering), answering)
 
 
 def test_calls_can_go_through_a_proxy_that_only_sees_the_host(secure_api, certificate, proxy):

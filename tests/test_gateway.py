@@ -118,11 +118,16 @@ class Client:
         self.gateway = gw.Gateway(settings, self.log)
         self.server = gw.serve(self.gateway, ("127.0.0.1", 0))
 
-    def post(self, body=None, path="/v1/messages?beta=true", token="placeholder", **headers):
+    def send(self, body=None, path="/v1/messages?beta=true", token="placeholder", **headers):
+        """Send a request, and return the connection on which its answer will arrive."""
         body = request() if body is None else body
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=20)
         headers = {"authorization": f"Bearer {token}", "anthropic-beta": "effort-2025-11-24", **headers}
         connection.request("POST", path, body if isinstance(body, bytes) else json.dumps(body), headers)
+        return connection
+
+    def post(self, *args, **settings):
+        connection = self.send(*args, **settings)
         response = connection.getresponse()
         return response, response.read()
 
@@ -395,19 +400,47 @@ def test_us_only_inference_costs_more(api):
     assert client.account()["measured_usd"] == pytest.approx(USAGE_COST * 1.1)
 
 
-def test_finishing_cuts_calls_in_flight_and_still_counts_them(api):
-    api.answer = lambda handler: api.stream(handler, GOOD, pause=8)
-    client = Client(api)
-    threading.Thread(target=client.post, daemon=True).start()
-    while not api.calls:
+def finish_during_a_call(api, client, answering, patience=2):
+    """Finish while the API is silent, in the middle of its answer or before it. Returns the call as it was counted."""
+    api.answer = (lambda handler: api.stream(handler, GOOD, pause=8)) if answering else (lambda handler: time.sleep(8))
+    connection = client.send()
+    if answering:
+        response = connection.getresponse()
+        assert response.status == 200 and response.read1()  # so the gateway has read the first half
+    give_up = time.monotonic() + 10
+    while not api.calls and time.monotonic() < give_up:
         time.sleep(0.01)
-    time.sleep(0.1)
-    began = time.monotonic()
-    gw.finish(client.gateway)
-    assert time.monotonic() - began < 2
-    totals = client.account()
-    assert totals["calls"][0]["outcome"] == "cut" and totals["upper_usd"] > totals["measured_usd"]
-    assert client.events[-1]["event"] == "closed"
+    assert len(api.calls) == 1
+    gw.finish(client.gateway, patience)
+    *_, closed = events = client.events
+    [call] = account(events)["calls"]
+    connection.close()
+    assert closed["event"] == "closed" and closed["upper_usd"] == pytest.approx(call["upper_usd"])
+    return call
+
+
+def check_that_it_was_cut(call, answering):
+    # The gateway runs in a Linux container. There, shutting a socket down wakes the thread that reads from it. On
+    # Windows it does not, so all that can be checked is that the call counts in full.
+    if sys.platform == "win32" and call["outcome"] == "unknown":
+        assert call["upper_usd"] == call["reserved_usd"]
+    elif answering:  # the prompt is known, and the answer can have been anything up to its limit
+        assert call["outcome"] == "cut" and call["upper_usd"] == pytest.approx((40 + 5000 + 1000 + 1000 * 20) / 1e6)
+    else:
+        assert call["outcome"] == "lost" and call["upper_usd"] == call["reserved_usd"]
+
+
+@pytest.mark.parametrize("answering", [True, False])
+def test_finishing_cuts_calls_in_flight_and_still_counts_them(api, answering):
+    check_that_it_was_cut(finish_during_a_call(api, Client(api), answering), answering)
+
+
+@pytest.mark.parametrize("answering", [True, False])
+def test_a_call_that_cannot_be_cut_counts_in_full(api, answering, monkeypatch):
+    client = Client(api)
+    monkeypatch.setattr(client.gateway, "cut_calls_in_flight", lambda: None)
+    call = finish_during_a_call(api, client, answering, patience=0.2)
+    assert call["outcome"] == "unknown" and call["upper_usd"] == call["reserved_usd"] > 0
 
 
 def test_a_log_that_stops_short_counts_open_calls_in_full(api):
