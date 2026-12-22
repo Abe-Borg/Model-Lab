@@ -72,7 +72,7 @@ def plan_trials(experiment):
 
 
 def printable(text):
-    """Text from an agent or a server, without the control characters that could take over a terminal."""
+    """Text that may come from a container, as one line without anything that could take over a terminal."""
     return "".join(letter if letter.isprintable() else " " for letter in text)
 
 
@@ -93,7 +93,7 @@ def end_state(ended, spending, agent):
     if ended.exit_code == 0 and agent["finished"] and not agent["error"]:
         return "completed", ""
     if agent["api_error_status"] is not None:
-        return "api_error", f"status {agent['api_error_status']}: {printable(agent['final_message'][:300])}"
+        return "api_error", f"status {agent['api_error_status']}: {agent['final_message'][:300]}"
     memory = ", out of memory" if ended.out_of_memory else ""
     return "agent_error", f"exit code {ended.exit_code}{memory}" + ("" if agent["finished"] else ", no final report")
 
@@ -254,7 +254,7 @@ class Run:
             if trial["state"] == "running":
                 self.save(trial, state="interrupted", detail=reason)
         except Exception as error:  # a mistake in ModelLab must not leave a trial without a result
-            problem = f"ModelLab failed: {type(error).__name__}: {error}"
+            problem = printable(f"ModelLab failed: {type(error).__name__}: {error}")
             reason = f"{problem} (at {trial['id']})"
             (self.folder / "modellab-error.txt").write_text(traceback.format_exc(), encoding="utf-8")
             if trial["state"] == "running":
@@ -392,7 +392,7 @@ class Run:
             state, detail = end_state(ended, spending, agent)
         trial.update(
             state=state,
-            detail=detail,
+            detail=printable(detail),
             ended_at=now(),
             seconds=ended.seconds if ended else None,
             exit_code=ended.exit_code if ended else None,

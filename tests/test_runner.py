@@ -6,8 +6,9 @@ from collections import Counter
 import pytest
 from conftest import EXPERIMENT_FILE
 from fakes import BAD, EXPERIMENT, FIXTURE, GOOD, KEY, LOCK, call, judgement, play, records
+from test_claude_code import SAMPLES
 
-from modellab import ModelLabError, config, containers, freeze, runner, verify
+from modellab import ModelLabError, config, containers, freeze, report, runner, verify
 from modellab.containers import Ended
 
 STOPPED = Ended(exit_code=1, seconds=60.0)
@@ -184,16 +185,32 @@ def test_the_work_is_safe_when_the_checks_are_cut_short(tmp_path, trouble, statu
     assert records(run)[0]["verdict"] == "pass" and records(run)[0]["success"]
 
 
-def test_what_an_agent_says_cannot_control_the_terminal():
-    agent = {
-        "ending": None,
-        "finished": True,
-        "error": True,
-        "api_error_status": 400,
-        "final_message": "a\x1b[2Jb\r\nc",
-    }
-    _, detail = runner.end_state(STOPPED, {"stopped": None}, agent)
-    assert detail == "status 400: a [2Jb  c"
+ESCAPE = "a\x1b[2Jb\r\n[1/6] 01-low  completed"  # clears the screen, then invents a result
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        {"final_message": ESCAPE},
+        {"log": [*call(1, "low"), {"event": "stopped", "reason": "treatment", "message": ESCAPE}], "ended": STOPPED},
+        {"log": [*call(1, "low"), {"event": "stopped", "reason": "budget", "message": ESCAPE}], "ended": STOPPED},
+        {"raises": containers.DockerError(ESCAPE)},
+        {"raises": ZeroDivisionError(ESCAPE)},
+    ],
+    ids=["the agent", "a refused request", "the budget", "Docker", "a mistake in ModelLab"],
+)
+def test_nothing_from_a_container_can_control_the_terminal(tmp_path, stage):
+    if message := stage.get("final_message"):
+        *lines, last = (SAMPLES / "api-error-400.jsonl").read_text(encoding="utf-8").splitlines()
+        lines.append(json.dumps({**json.loads(last), "result": message}))
+        (tmp_path / "sample.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        stage = {"sample": tmp_path / "sample", "ended": STOPPED}
+    said = []
+    run = play(tmp_path, [stage], say=said.append)
+    printed = "\n".join([*said, report.write(run.folder)])
+    assert "a [2Jb  [1/6] 01-low  completed" in printed
+    assert "\n[1/6] 01-low  completed" not in printed
+    assert all(letter.isprintable() for letter in printed.replace("\n", ""))
 
 
 # --- Checking again ----------------------------------------------------------------------------------

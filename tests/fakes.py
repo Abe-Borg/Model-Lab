@@ -130,11 +130,11 @@ PREPARED = {
 }
 
 
-def play(folder, plays=(), verdicts=(), *, authorized=100.0, rehearsal=False, name="run"):
+def play(folder, plays=(), verdicts=(), *, authorized=100.0, rehearsal=False, name="run", say=lambda text: None):
     """Run the experiment with one description of a Stage per trial. Missing ones go right."""
     run = runner.Run(
         EXPERIMENT, LOCK, folder / name, access={"api_key": KEY}, authorized_usd=authorized, rehearsal=rehearsal,
-        say=lambda text: None,
+        say=say,
     )  # fmt: skip
     plays, verdicts = iter(plays), iter(verdicts)
     run.stages = []
