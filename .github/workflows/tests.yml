@@ -36,3 +36,31 @@ jobs:
       - run: python -m pip install -r requirements.txt
       - run: docker version
       - run: python -m pytest -m docker
+
+  with-docker-on-windows: # like Docker Desktop: Windows programs, and a Linux Docker Engine in WSL 2
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      WSL_UTF8: 1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -r requirements.txt
+      - name: Start Docker in WSL 2
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          wsl --install Ubuntu-24.04 --no-launch --web-download
+          wsl -d Ubuntu-24.04 -u root -- apt-get update -qq
+          wsl -d Ubuntu-24.04 -u root -- apt-get install -qqy docker.io
+          wsl -d Ubuntu-24.04 -u root -- systemctl disable --now docker.service docker.socket
+          $address = (wsl -d Ubuntu-24.04 -- hostname -I).Split()[0]
+          "DOCKER_HOST=tcp://${address}:2375" >> $env:GITHUB_ENV
+          Start-Process wsl -WindowStyle Hidden -ArgumentList '-d Ubuntu-24.04 -u root -- sh -c "dockerd -H tcp://0.0.0.0:2375 --tls=false > /var/log/dockerd.log 2>&1"'
+      - name: Wait for Docker
+        run: |
+          foreach ($i in 1..30) { docker version; if ($?) { exit 0 }; Start-Sleep 3 }
+          wsl -d Ubuntu-24.04 -u root -- tail -50 /var/log/dockerd.log
+          exit 1
+      - run: python -m pytest -m docker
