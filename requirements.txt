@@ -1,0 +1,4 @@
+# ModelLab itself needs only Python 3.11 or newer and Docker. These are for its tests.
+pypdf==7.4.2
+pypdfium2==5.16.0
+pytest==9.2.0

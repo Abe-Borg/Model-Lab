@@ -1,0 +1,486 @@
+"""The gateway against a fake API that can misbehave in every way that matters for the budget."""
+
+import http.client
+import io
+import json
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from modellab import gateway as gw
+from modellab.budget import account
+
+ROOT = Path(__file__).resolve().parent.parent
+PRICES = {"input": 4, "cache_write_5m": 5, "cache_write_1h": 8, "cache_read": 0.2, "output": 20}
+USAGE = {
+    "input_tokens": 10,
+    "cache_creation_input_tokens": 1000,
+    "cache_read_input_tokens": 5000,
+    "cache_creation": {"ephemeral_5m_input_tokens": 1000, "ephemeral_1h_input_tokens": 0},
+    "output_tokens": 1,
+}
+# 10 x $4 + 1000 x $5 + 5000 x $0.20 + 200 x $20, per million
+USAGE_COST = (40 + 5000 + 1000 + 4000) / 1e6
+
+
+def sse(*events):
+    return b"".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in events)
+
+
+def start(model="claude-opus-5-6", usage=USAGE):
+    return {"type": "message_start", "message": {"id": "msg_1", "model": model, "usage": usage}}
+
+
+TEXT = {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "héllo"}}
+END = {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 200}}
+STOP = {"type": "message_stop"}
+GOOD = sse(start(), TEXT, END, STOP)
+
+
+class FakeApi:
+    """Answers with whatever the test puts in "answer": a function that is given the request handler."""
+
+    def __init__(self):
+        self.requests, self.count, self.answer = [], 100, lambda handler: self.stream(handler, GOOD)
+        api = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["content-length"]))
+                api.requests.append((self.path, dict(self.headers), body))
+                if self.path.startswith("/v1/messages/count_tokens"):
+                    status, answer = (200, {"input_tokens": api.count}) if api.count else (400, {"error": {}})
+                    api.json(self, status, answer)
+                else:
+                    api.answer(self)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    @staticmethod
+    def json(handler, status, answer, **headers):
+        data = json.dumps(answer).encode()
+        handler.send_response(status)
+        handler.send_header("content-type", "application/json")
+        handler.send_header("content-length", str(len(data)))
+        for name, value in headers.items():
+            handler.send_header(name.replace("_", "-"), value)
+        handler.end_headers()
+        handler.wfile.write(data)
+
+    @staticmethod
+    def stream(handler, data, pause=0.0):
+        """Send bytes as a stream, optionally with a pause in the middle, then hang up."""
+        handler.send_response(200)
+        handler.send_header("content-type", "text/event-stream; charset=utf-8")
+        handler.send_header("request-id", "req_123")
+        handler.send_header("connection", "close")
+        handler.end_headers()
+        middle = len(data) // 2 + 3  # not at the end of an event, or even of a character
+        for part in (data[:middle], data[middle:]):
+            handler.wfile.write(part)
+            handler.wfile.flush()
+            time.sleep(pause)
+        handler.close_connection = True
+
+    @property
+    def calls(self):
+        return [request for request in self.requests if "count_tokens" not in request[0]]
+
+
+@pytest.fixture
+def api():
+    fake = FakeApi()
+    yield fake
+    fake.server.shutdown()
+    fake.server.server_close()
+
+
+class Client:
+    def __init__(self, api, **settings):
+        self.log = io.StringIO()
+        settings = {
+            "upstream": api.url, "api_key": "sk-real-key", "token": "placeholder", "model": "claude-opus-5-6",
+            "effort": "low", "limit_usd": 1.0, "prices": PRICES, **settings,
+        }  # fmt: skip
+        self.gateway = gw.Gateway(settings, self.log)
+        self.server = gw.serve(self.gateway, ("127.0.0.1", 0))
+
+    def post(self, body=None, path="/v1/messages?beta=true", token="placeholder", **headers):
+        body = request() if body is None else body
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=20)
+        headers = {"authorization": f"Bearer {token}", "anthropic-beta": "effort-2025-11-24", **headers}
+        connection.request("POST", path, body if isinstance(body, bytes) else json.dumps(body), headers)
+        response = connection.getresponse()
+        return response, response.read()
+
+    @property
+    def events(self):
+        return [json.loads(line) for line in self.log.getvalue().splitlines()]
+
+    def account(self, calls=1):
+        """The totals, once the gateway has recorded the outcome of so many calls."""
+        give_up = time.monotonic() + 5
+        while time.monotonic() < give_up:
+            if sum(event["event"] == "result" for event in self.events) >= calls:
+                break
+            time.sleep(0.01)
+        return account(self.events)
+
+
+def request(**changes):
+    body = {
+        "model": "claude-opus-5-6",
+        "max_tokens": 1000,
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]},
+            {"role": "system", "content": "Environment", "output_config": {"effort": "low"}},
+        ],
+        "output_config": {"effort": "low"},
+        "stream": True,
+        **changes,
+    }
+    return {key: value for key, value in body.items() if value is not None}
+
+
+def test_passes_calls_through_unchanged_and_measures_them(api):
+    client = Client(api)
+    response, data = client.post(**{"x-claude-code-request-class": "main"})
+    assert response.status == 200 and data == GOOD
+    assert response.headers["request-id"] == "req_123"
+
+    [(path, headers, body)] = api.calls
+    assert path == "/v1/messages?beta=true"
+    assert json.loads(body) == request()
+    assert headers["anthropic-beta"] == "effort-2025-11-24"
+    assert headers["x-api-key"] == "sk-real-key"
+    assert "authorization" not in {name.lower() for name in headers}
+
+    totals = client.account()
+    assert totals["measured_usd"] == totals["upper_usd"] == pytest.approx(USAGE_COST)
+    [call] = totals["calls"]
+    assert call["outcome"] == "complete" and call["efforts"] == ["low"] and call["served_model"] == "claude-opus-5-6"
+    assert call["tokens"] == {
+        "input": 10, "cache_write_5m": 1000, "cache_write_1h": 0, "cache_read": 5000, "output": 200,
+    }  # fmt: skip
+    assert totals["stopped"] is None
+
+
+def test_the_key_never_reaches_the_client_or_the_log(api):
+    client = Client(api)
+    response, data = client.post()
+    client.account()
+    assert "sk-real-key" not in client.log.getvalue() + data.decode() + str(response.headers)
+
+
+def test_streams_as_it_arrives(api):
+    api.answer = lambda handler: api.stream(handler, GOOD, pause=0.6)
+    client = Client(api)
+    connection = http.client.HTTPConnection("127.0.0.1", client.server.server_port, timeout=20)
+    began = time.monotonic()
+    connection.request("POST", "/v1/messages", json.dumps(request()), {"authorization": "Bearer placeholder"})
+    first = connection.getresponse().read1(65536)
+    assert first and time.monotonic() - began < 0.5
+
+
+def test_a_call_without_streaming_is_measured_too(api):
+    message = {"model": "claude-opus-5-6", "stop_reason": "end_turn", "usage": {**USAGE, "output_tokens": 200}}
+    api.answer = lambda handler: api.json(handler, 200, message)
+    client = Client(api)
+    response, data = client.post(request(stream=None))
+    assert json.loads(data) == message
+    assert client.account()["measured_usd"] == pytest.approx(USAGE_COST)
+
+
+def test_refuses_a_call_that_might_not_fit_before_making_it(api):
+    client = Client(api, limit_usd=0.04)  # a call can cost $0.035 and does cost $0.010
+    assert client.post()[0].status == 200
+    response, data = client.post()
+    assert response.status == 402 and response.headers["x-should-retry"] == "false"
+    assert "trial" in json.loads(data)["error"]["message"]
+    assert len(api.calls) == 1
+    totals = client.account()
+    assert totals["stopped"]["reason"] == "budget"
+    assert totals["upper_usd"] == pytest.approx(USAGE_COST)
+
+
+def test_never_exceeds_the_limit_with_many_calls_at_once(api):
+    costly = sse(
+        start(usage={**USAGE, "input_tokens": 100, "cache_creation_input_tokens": 0}),
+        {**END, "usage": {"output_tokens": 1000}},
+        STOP,
+    )
+    api.answer = lambda handler: api.stream(handler, costly, pause=0.02)
+    client = Client(api, limit_usd=0.2)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(client.post()[0].status)) for _ in range(24)]
+    [thread.start() for thread in threads]
+    [thread.join() for thread in threads]
+    totals = client.account(len(api.calls))
+    assert set(results) == {200, 402}
+    assert totals["measured_usd"] == pytest.approx(len(api.calls) * (100 * 4 + 5000 * 0.2 + 1000 * 20) / 1e6)
+    assert 0.15 < totals["upper_usd"] <= 0.2
+
+
+def test_a_long_prompt_is_counted_when_its_size_in_bytes_would_not_fit(api):
+    long = request(system=[{"type": "text", "text": "word " * 40_000}])
+    api.count = 50_000
+    client = Client(api, limit_usd=0.5)  # 200 KB as tokens would be over $1
+    assert client.post(long)[0].status == 200
+    [call] = client.account()["calls"]
+    assert call["basis"] == "counted" and call["prompt_tokens_assumed"] == 54_500
+    counted = json.loads(api.requests[0][2])
+    assert "max_tokens" not in counted and "stream" not in counted
+    api.count = None  # counting fails: fall back to the size, which does not fit
+    assert client.post(long)[0].status == 402
+    assert len(api.calls) == 1
+
+
+def test_images_and_documents_need_a_count(api):
+    page = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}
+    body = request(
+        messages=[{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [page]}]}]
+    )
+    client = Client(api)
+    assert client.post(body)[0].status == 200
+    assert client.account()["calls"][0]["basis"] == "counted"
+    api.count = None
+    assert client.post(body)[0].status == 402
+    assert client.account()["stopped"]["reason"] == "unpriceable"
+
+
+@pytest.mark.parametrize(
+    "changes, reason",
+    [
+        ({"model": "claude-haiku-5-5"}, "treatment"),
+        ({"output_config": {"effort": "high"}}, "treatment"),
+        ({"output_config": None, "messages": []}, "treatment"),
+        ({"speed": "fast"}, "unpriceable"),
+        ({"fallbacks": "default"}, "unpriceable"),
+        ({"tools": [{"type": "web_search_20260318", "name": "web_search"}]}, "unpriceable"),
+        ({"context_management": {"edits": [{"type": "compact_20260112"}]}}, "unpriceable"),
+        ({"max_tokens": None}, "unpriceable"),
+    ],
+)
+def test_ends_the_trial_when_a_call_is_not_the_treatment_or_has_no_price(api, changes, reason):
+    client = Client(api)
+    assert client.post(request(**changes))[0].status == 402
+    assert client.post()[0].status == 402  # and nothing more after that
+    assert api.requests == []
+    totals = client.account(0)
+    assert totals["stopped"]["reason"] == reason and totals["upper_usd"] == 0
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        json.dumps(request()).replace('"max_tokens": 1000', '"max_tokens": 128000, "max_tokens": 1').encode(),
+        json.dumps(request()).replace('"effort": "low"', '"effort": "max", "effort": "low"').encode(),
+        b"[" * 100_000,
+        b"[]",
+        b"max_tokens=1",
+    ],
+)
+def test_a_request_that_could_be_read_in_two_ways_is_refused(api, data):
+    client = Client(api)
+    assert client.post(data)[0].status == 402
+    assert api.requests == [] and client.account(0)["stopped"]["reason"] == "unpriceable"
+
+
+def test_side_requests_may_use_another_effort_and_are_recorded(api):
+    client = Client(api)
+    body = request(output_config={"effort": "medium"}, messages=[])
+    assert client.post(body, **{"x-claude-code-request-class": "auxiliary"})[0].status == 200
+    [call] = client.account()["calls"]
+    assert call["request_class"] == "auxiliary" and call["efforts"] == ["medium"]
+
+
+def test_api_errors_are_passed_on_and_cost_nothing(api):
+    error = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+    api.answer = lambda handler: api.json(handler, 529, error, retry_after="3", x_should_retry="true")
+    client = Client(api)
+    response, data = client.post()
+    assert response.status == 529 and json.loads(data) == error
+    assert response.headers["retry-after"] == "3" and response.headers["x-should-retry"] == "true"
+    totals = client.account()
+    assert totals["upper_usd"] == 0 and totals["stopped"] is None
+    assert totals["calls"][0]["outcome"] == "rejected" and totals["calls"][0]["error"]["type"] == "overloaded_error"
+
+
+def test_a_stream_that_breaks_off_counts_at_the_most_it_can_have_cost(api):
+    api.answer = lambda handler: api.stream(handler, sse(start(), TEXT))
+    client = Client(api)
+    client.post()
+    totals = client.account()
+    assert totals["calls"][0]["outcome"] == "cut"
+    assert totals["measured_usd"] == pytest.approx((40 + 5000 + 1000 + 1 * 20) / 1e6)
+    assert totals["upper_usd"] == pytest.approx((40 + 5000 + 1000 + 1000 * 20) / 1e6)
+    assert totals["stopped"] is None  # a broken connection is not a reason to end the trial
+
+
+def test_an_error_in_the_middle_of_a_stream_is_not_success(api):
+    api.answer = lambda handler: api.stream(handler, sse(start(), {"type": "error", "error": {"type": "api_error"}}))
+    client = Client(api)
+    client.post()
+    [call] = client.account()["calls"]
+    assert call["outcome"] == "cut" and call["error"] == {"type": "api_error"}
+
+
+def test_no_answer_at_all_counts_the_whole_reservation(api):
+    def hang_up(handler):
+        handler.close_connection = True
+        handler.connection.close()
+
+    api.answer = hang_up
+    client = Client(api)
+    assert client.post()[0].status == 502
+    totals = client.account()
+    assert totals["calls"][0]["outcome"] == "lost"
+    assert totals["upper_usd"] == totals["calls"][0]["reserved_usd"] > 0
+
+
+def test_an_unreachable_api_costs_nothing(api):
+    client = Client(api, upstream="http://127.0.0.1:9")
+    assert client.post()[0].status == 502
+    totals = client.account()
+    assert totals["calls"][0]["outcome"] == "not sent" and totals["upper_usd"] == 0
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        sse({"type": "message_start", "message": {"model": "claude-opus-5-6"}}, STOP),
+        sse(start(usage={**USAGE, "server_tool_use": {"web_search_requests": 1}}), END, STOP),
+        sse(start(usage={**USAGE, "speed": "fast"}), END, STOP),
+        sse(start(usage={**USAGE, "iterations": [{"type": "fallback_message"}, {"type": "message"}]}), END, STOP),
+        sse(start(usage={**USAGE, "input_tokens": 900_000}), END, STOP),  # more than was reserved
+    ],
+    ids=["no usage", "server tools", "fast mode", "several attempts", "over the reservation"],
+)
+def test_ends_the_trial_when_spending_cannot_be_measured(api, answer):
+    api.answer = lambda handler: api.stream(handler, answer)
+    client = Client(api)
+    client.post()
+    totals = client.account()
+    assert totals["upper_usd"] >= totals["calls"][0]["reserved_usd"]
+    assert client.post()[0].status == 402
+    assert client.account()["stopped"]["reason"] == "metering"
+
+
+def test_ends_the_trial_when_another_model_answers(api):
+    api.answer = lambda handler: api.stream(handler, sse(start(model="claude-opus-4-8"), END, STOP))
+    client = Client(api)
+    client.post()
+    client.account()
+    assert client.post()[0].status == 402
+    assert client.account()["stopped"]["reason"] == "treatment"
+
+
+def test_us_only_inference_costs_more(api):
+    api.answer = lambda handler: api.stream(handler, sse(start(usage={**USAGE, "inference_geo": "us"}), END, STOP))
+    client = Client(api)
+    client.post()
+    assert client.account()["measured_usd"] == pytest.approx(USAGE_COST * 1.1)
+
+
+def test_finishing_cuts_calls_in_flight_and_still_counts_them(api):
+    api.answer = lambda handler: api.stream(handler, GOOD, pause=8)
+    client = Client(api)
+    threading.Thread(target=client.post, daemon=True).start()
+    while not api.calls:
+        time.sleep(0.01)
+    time.sleep(0.1)
+    began = time.monotonic()
+    gw.finish(client.gateway)
+    assert time.monotonic() - began < 2
+    totals = client.account()
+    assert totals["calls"][0]["outcome"] == "cut" and totals["upper_usd"] > totals["measured_usd"]
+    assert client.events[-1]["event"] == "closed"
+
+
+def test_a_log_that_stops_short_counts_open_calls_in_full(api):
+    client = Client(api)
+    client.post()
+    client.account()
+    events = [event for event in client.events if event["event"] != "result"]
+    totals = account(events)
+    assert totals["calls"][0]["outcome"] == "unknown"
+    assert totals["upper_usd"] == totals["calls"][0]["reserved_usd"]
+
+
+def test_only_the_trials_own_token_and_only_two_endpoints(api):
+    client = Client(api)
+    assert client.post(token="guess")[0].status == 401
+    for path in ("/v1/files", "http://elsewhere.example/v1/messages", "/v1/messages/batches", "/v1/messages/"):
+        assert client.post(path=path)[0].status == 404
+    assert api.requests == []
+    response, data = client.post(path="/v1/messages/count_tokens")
+    assert response.status == 200 and json.loads(data) == {"input_tokens": 100}
+
+
+def test_one_hour_cache_writes_reserve_more(api):
+    client = Client(api)
+    client.post()
+    marked = {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+    client.post(request(messages=[{"role": "user", "content": [marked]}]))
+    first, second = client.account(2)["calls"]
+    assert (first["cache_writes"], second["cache_writes"]) == ("5m", "1h")
+    assert second["reserved_usd"] > first["reserved_usd"]
+
+
+# --- As a process of its own, the way it runs in its container ---------------------------------------
+
+
+def run_gateway(api, *arguments, **settings):
+    settings = {
+        "upstream": api.url, "api_key": "sk-real-key", "token": "placeholder", "model": "claude-opus-5-6",
+        "effort": "low", "limit_usd": 1.0, "prices": PRICES, "deadline_seconds": 30, **settings,
+    }  # fmt: skip
+    process = subprocess.Popen(
+        [sys.executable, "-m", "modellab.gateway", *arguments],
+        cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    process.stdin.write(json.dumps(settings) + "\n")
+    process.stdin.flush()
+    return process
+
+
+@pytest.mark.parametrize("how", ["ModelLab goes away", "time is up"])
+def test_the_process_ends_with_modellab_or_at_its_deadline(api, how):
+    process = run_gateway(api, deadline_seconds=0.2 if how == "time is up" else 30)
+    assert json.loads(process.stdout.readline())["event"] == "listening"
+    if how == "ModelLab goes away":
+        process.stdin.close()
+    events = [json.loads(line) for line in process.stdout]
+    assert process.wait(10) == 0
+    assert events[-1]["event"] == "closed"
+    assert [event["reason"] for event in events if event["event"] == "stopped"] == (
+        ["deadline"] if how == "time is up" else []
+    )
+
+
+def test_one_free_call_shows_whether_the_api_can_be_used(api):
+    process = run_gateway(api, "test")
+    assert json.loads(process.communicate()[0]) == {
+        "event": "counted",
+        "at": pytest.approx(0, abs=5),
+        "prompt_tokens": 100,
+    }
+    [(path, headers, body)] = api.requests
+    assert path == "/v1/messages/count_tokens" and headers["x-api-key"] == "sk-real-key"
+
+    api.count = None
+    answer = json.loads(run_gateway(api, "test").communicate()[0])
+    assert answer["event"] == "count_failed" and answer["status"] == 400
