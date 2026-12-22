@@ -1,0 +1,4 @@
+* text=auto eol=lf
+
+# Benchmarks are frozen: every byte is hashed, so git must not convert line endings on any platform.
+/benchmarks/** -text

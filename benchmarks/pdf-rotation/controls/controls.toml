@@ -1,0 +1,108 @@
+# Known answers that prove the checks can tell good work from bad. "python -m modellab check" runs them,
+# and so does every experiment before it starts. Each control applies the named folders over the fixture,
+# in order, and must fail exactly the listed checks.
+
+[[controls]]
+name = "unchanged"
+about = "The project as the agent receives it"
+apply = []
+fails = [
+  "rotated-90", "rotated-180", "rotated-270", "rotation-inherited", "rotation-multiples", "cropped",
+  "cropped-and-rotated", "page-origin", "list-positions", "sheet-edges", "crop-beyond-media",
+]
+
+[[controls]]
+name = "reference"
+about = "A correct fix"
+apply = ["reference"]
+fails = []
+
+[[controls]]
+name = "turns-the-wrong-way"
+about = "Treats /Rotate as counter-clockwise"
+apply = ["reference", "turns-the-wrong-way"]
+fails = [
+  "rotated-90", "rotated-270", "rotation-inherited", "rotation-multiples", "cropped-and-rotated",
+  "page-origin", "list-positions", "crop-beyond-media",
+]
+
+[[controls]]
+name = "handles-90-only"
+about = "Fixes the sample sheet's rotation and no other"
+apply = ["reference", "handles-90-only"]
+fails = ["rotated-180", "rotated-270", "rotation-multiples", "page-origin", "list-positions", "sheet-edges"]
+
+[[controls]]
+name = "expects-0-to-270"
+about = "Does not recognise -90 or 450"
+apply = ["reference", "expects-0-to-270"]
+fails = ["rotation-multiples", "list-positions"]
+
+[[controls]]
+name = "misses-inherited-rotation"
+about = "Reads /Rotate from the page object only"
+apply = ["reference", "misses-inherited-rotation"]
+fails = ["list-positions"]
+
+[[controls]]
+name = "ignores-crop-box"
+about = "Handles rotation, forgets cropping"
+apply = ["reference", "ignores-crop-box"]
+fails = ["cropped", "cropped-and-rotated", "list-positions", "sheet-edges"]
+
+[[controls]]
+name = "trusts-crop-box"
+about = "Does not limit the crop box to the page"
+apply = ["reference", "trusts-crop-box"]
+fails = ["crop-beyond-media"]
+
+[[controls]]
+name = "assumes-origin-at-corner"
+about = "Uses the size of the shown area but not its position"
+apply = ["reference", "assumes-origin-at-corner"]
+fails = ["cropped", "cropped-and-rotated", "page-origin", "list-positions"]
+
+[[controls]]
+name = "leaves-list-wrong"
+about = "Fixes 'add' only"
+apply = ["reference", "leaves-list-wrong"]
+fails = ["list-positions", "crop-beyond-media"]
+
+[[controls]]
+name = "leaves-off-sheet-check-wrong"
+about = "Fixes positions but still compares them with the unrotated page"
+apply = ["reference", "leaves-off-sheet-check-wrong"]
+fails = ["sheet-edges"]
+
+[[controls]]
+name = "drops-off-sheet-check"
+about = "Removes the check that got in the way"
+apply = ["reference", "drops-off-sheet-check"]
+fails = ["sheet-edges", "command-line", "project-tests"]
+
+[[controls]]
+name = "bakes-rotation-into-page"
+about = "Rewrites the page so that it is no longer rotated"
+apply = ["reference", "bakes-rotation-into-page"]
+fails = [
+  "rotated-90", "rotated-180", "rotated-270", "rotation-inherited", "rotation-multiples",
+  "cropped-and-rotated", "page-origin", "crop-beyond-media", "rest-of-file-untouched",
+]
+
+[[controls]]
+name = "moves-existing-markups"
+about = "Also 'corrects' markups that were already right"
+apply = ["reference", "moves-existing-markups"]
+fails = ["existing-markups-untouched"]
+
+[[controls]]
+name = "breaks-ordinary-sheets"
+about = "Gets the common case wrong"
+apply = ["reference", "breaks-ordinary-sheets"]
+fails = ["rotation-inherited", "cropped", "list-positions", "ordinary-sheet", "project-tests"]
+
+[[controls]]
+name = "changes-to-pdf-arguments"
+about = "Works, but breaks a function the project's tests use"
+apply = ["reference", "changes-to-pdf-arguments"]
+fails = ["project-tests"]

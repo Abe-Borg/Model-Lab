@@ -1,0 +1,9 @@
+[project]
+name = "sheetmark"
+version = "1.4.0"
+description = "Review markups on PDF drawing sheets"
+requires-python = ">=3.11"
+dependencies = ["pypdf>=7"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

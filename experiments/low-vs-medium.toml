@@ -1,0 +1,23 @@
+# An experiment: which agent configurations to compare on a benchmark, and how often.
+
+name = "low-vs-medium"
+question = "Is Low reasoning effort good enough for a fix like this one, and what does it save?"
+benchmark = "../benchmarks/pdf-rotation"
+repeats = 3
+# Decides which arm goes first in each pair.
+seed = 1
+
+[agent]  # the same for every arm
+harness = "claude-code"
+version = "2.1.355"
+model = "claude-opus-5-6"
+# Per model call. A higher cap needs a larger reservation before each call, so the budget is used up sooner.
+max_output_tokens = 32000
+
+[[arms]]
+name = "low"
+effort = "low"
+
+[[arms]]
+name = "medium"
+effort = "medium"

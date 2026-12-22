@@ -1,0 +1,13 @@
+{
+  "benchmark": "pdf-rotation",
+  "version": 1,
+  "fingerprint": "sha256:54b0ca48da492cd8ebbe10782d641718c59a3469f48a1a4faf6a3f77d8864dd6",
+  "parts": {
+    "benchmark.toml": "sha256:3b4fd6602904e03153ee76cb9e9a7089efe157cda57bcc3603b0138b55ae059f",
+    "prompt": "sha256:6c8849dae30842bcea6a88bc64652f4466b16ee15560d911911649971d9c6565",
+    "fixture": "sha256:1a46126d26f87113b920418c7cb72ac9b9836fc8b3e93f1d895f2246b69d2698",
+    "environment": "sha256:ea1fa392b5338eee221b97e6198e3b450f6232a2130eeb7d8de79a2a4e4ed6f9",
+    "checks": "sha256:44883dfc0b91d5e63402a5be9fda15d633bf7e49c8b077b70080938c4b938f45"
+  },
+  "controls": "sha256:d58ab757f3fb8ad31e491c3302eb4a5fec63b6c5892e3d1f0e19482f59b91e01"
+}

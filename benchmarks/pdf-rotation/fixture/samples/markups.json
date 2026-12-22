@@ -1,0 +1,5 @@
+[
+  {"page": 1, "type": "box", "at": [612, 402, 756, 474], "text": "Confirm unit size", "author": "RV"},
+  {"page": 1, "type": "cloud", "points": [[1010, 520], [1260, 520], [1260, 690], [1010, 690]], "text": "Revised layout", "author": "RV", "color": "#0050c8"},
+  {"page": 1, "type": "arrow", "from": [420, 980], "to": [540, 900], "text": "Reroute here", "author": "RV"}
+]

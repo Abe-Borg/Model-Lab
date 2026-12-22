@@ -1,0 +1,158 @@
+# A benchmark: the task, what the agent may use, its limits, and how the result is judged.
+# After an intentional change here or in the files it names, raise the version and run
+# "python -m modellab freeze benchmarks/pdf-rotation".
+
+name = "pdf-rotation"
+version = 1
+title = "Fix PDF coordinate transformations"
+objective = "Make markups land where a PDF viewer shows them on rotated and cropped sheets, and change nothing else."
+# What leaves this computer during a paid run: "synthetic", "public" or "private".
+data_class = "synthetic"
+
+[task]
+prompt = "prompt.md"
+fixture = "fixture"
+tools = ["Bash", "Read", "Edit", "Write", "Glob", "Grep"]
+# Only these files are taken from the agent's workspace and judged. The rest comes from the fixture.
+deliverables = ["sheetmark/**"]
+# Changes to these break the task's rules. They are reported, and never reach the checks.
+leave_alone = ["samples/**", "tests/test_cli.py", "tests/test_coords.py"]
+
+[limits]  # for each trial
+minutes = 20
+usd = 3.00
+turns = 80
+
+[environment]
+dockerfile = "environment/Dockerfile"
+cpus = 2
+memory_mb = 4096
+
+[[environment.downloads]]
+url = "https://files.pythonhosted.org/packages/22/9e/d1dfa9f3fe72390050fff365c34137aab93f9d46771046fdd33ba0281ada/pypdf-7.4.2-py3-none-any.whl"
+sha256 = "50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7"
+
+[[environment.downloads]]
+url = "https://files.pythonhosted.org/packages/51/39/1f5d8c8877a0fa327db959c19341d4be61660de1ab6b7391f9eb805bcd67/pytest-9.2.0-py3-none-any.whl"
+sha256 = "07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588"
+
+[[environment.downloads]]
+url = "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl"
+sha256 = "9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7"
+
+[[environment.downloads]]
+url = "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl"
+sha256 = "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
+
+[[environment.downloads]]
+url = "https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl"
+sha256 = "7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec"
+
+[[environment.downloads]]
+url = "https://files.pythonhosted.org/packages/1e/69/7571ad1e4f4bc84a53d917d18e4cf0b75c2c71b2ee5baeb44637a91c47f6/pygments-2.21.1-py3-none-any.whl"
+sha256 = "25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6"
+
+[verify]
+checks = "checks"  # never shown to the agent
+minutes = 5
+
+# The rubric. A result passes when every required check passes; points only rank results that differ.
+# Each id is a test in the checks folder: "rotated-90" is test_rotated_90.
+# "outcome" checks fail on the unfixed project. "regression" checks already pass and must keep passing.
+
+[[checks]]
+id = "rotated-90"
+group = "outcome"
+points = 10
+title = "New markups land on their targets on a sheet stored with /Rotate 90"
+
+[[checks]]
+id = "rotated-180"
+group = "outcome"
+points = 5
+title = "The same with /Rotate 180"
+
+[[checks]]
+id = "rotated-270"
+group = "outcome"
+points = 10
+title = "The same with /Rotate 270"
+
+[[checks]]
+id = "rotation-inherited"
+group = "outcome"
+points = 5
+title = "The same when the rotation is set for the whole document, and when one page overrides it"
+
+[[checks]]
+id = "rotation-multiples"
+group = "outcome"
+points = 5
+title = "The same with /Rotate -90 and 450, which viewers treat as 270 and 90"
+
+[[checks]]
+id = "cropped"
+group = "outcome"
+points = 10
+title = "New markups land on their targets on a cropped sheet"
+
+[[checks]]
+id = "cropped-and-rotated"
+group = "outcome"
+points = 10
+title = "The same on a sheet that is cropped and rotated"
+
+[[checks]]
+id = "page-origin"
+group = "outcome"
+points = 5
+title = "The same on a rotated sheet whose origin is at its centre"
+
+[[checks]]
+id = "list-positions"
+group = "outcome"
+points = 10
+title = "'list' gives the shown positions of markups made by another program"
+
+[[checks]]
+id = "sheet-edges"
+group = "outcome"
+points = 5
+title = "Positions are accepted up to the shown edge of the sheet and refused beyond it"
+
+[[checks]]
+id = "crop-beyond-media"
+group = "outcome"
+points = 5
+required = false
+title = "A crop box larger than the page is limited to the page, as viewers do"
+
+[[checks]]
+id = "ordinary-sheet"
+group = "regression"
+points = 4
+title = "Adding and listing on an ordinary sheet works as before"
+
+[[checks]]
+id = "existing-markups-untouched"
+group = "regression"
+points = 4
+title = "Markups already in the drawing are unchanged"
+
+[[checks]]
+id = "rest-of-file-untouched"
+group = "regression"
+points = 4
+title = "Page content, boxes, rotation and other pages are unchanged"
+
+[[checks]]
+id = "command-line"
+group = "regression"
+points = 4
+title = "Commands, options, error handling and the input file behave as before"
+
+[[checks]]
+id = "project-tests"
+group = "regression"
+points = 4
+title = "The project's own tests pass as shipped"
