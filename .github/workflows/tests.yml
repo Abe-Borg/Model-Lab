@@ -39,7 +39,8 @@ jobs:
 
   with-docker-on-windows: # like Docker Desktop: Windows programs, and a Linux Docker Engine in WSL 2
     runs-on: windows-latest
-    timeout-minutes: 45
+    # Usually takes 8 minutes. GitHub's machine has been seen to freeze while it starts WSL. Then run the job again.
+    timeout-minutes: 20
     env:
       WSL_UTF8: 1
     steps:
