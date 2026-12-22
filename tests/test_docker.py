@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -101,40 +100,57 @@ def test_a_rehearsal_reports_every_kind_of_ending_for_what_it_is(tmp_path, monke
     assert "01-low: pass before, pass now" in output and "02-medium: fail before, fail now" in output
 
 
-@pytest.fixture
-def rehearsal():
-    """A rehearsal in a process of its own, stopped in the middle of its first trial."""
-    process = subprocess.Popen(
-        [sys.executable, "-u", "-m", "modellab", "rehearse", str(EXPERIMENT.path)],
-        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        # A shell's background jobs ignore Ctrl+C, and so would this, if the tests were started that way.
-        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+CTRL_C = """
+import os, signal, sys, threading, time
+from pathlib import Path
+sys.path.insert(0, ROOT)
+from modellab import cli, containers
+
+# Whoever started the tests may have told their programs to ignore Ctrl+C.
+signal.signal(signal.SIGINT, signal.default_int_handler)
+if sys.platform == "win32":
+    import ctypes
+    ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
+
+def press_ctrl_c_once_the_agent_is_at_work():
+    while not any('"event": "call"' in log.read_text(encoding="utf-8") for log in cli.RUNS.glob("*/trials/*/gateway.jsonl")):
+        time.sleep(0.05)
+    # Like a terminal does it: for every program that belongs to it.
+    if sys.platform == "win32":
+        os.kill(0, signal.CTRL_C_EVENT)
+    else:
+        os.killpg(0, signal.SIGINT)
+
+def noted(self, **options):
+    create(self, **options)
+    print("Trial:", self.name)
+
+create, containers.TrialContainers.__init__ = containers.TrialContainers.__init__, noted
+cli.RUNS, cli.CACHE = Path(RUNS), Path(CACHE)
+threading.Thread(target=press_ctrl_c_once_the_agent_is_at_work, daemon=True).start()
+sys.exit(cli.main(["rehearse", EXPERIMENT]))
+"""
+OWN_TERMINAL = {"creationflags": subprocess.CREATE_NEW_CONSOLE} if os.name == "nt" else {"start_new_session": True}
+
+
+def test_ctrl_c_ends_the_trial_and_cleans_up(environment, tmp_path):
+    runs, driver = tmp_path / "runs", tmp_path / "driver.py"
+    values = {"ROOT": ROOT, "RUNS": runs, "CACHE": CACHE, "EXPERIMENT": EXPERIMENT.path}
+    lines = [f"{name} = {str(value)!r}" for name, value in values.items()]
+    driver.write_text("\n".join(lines) + CTRL_C, encoding="utf-8")
+    ended = subprocess.run(
+        [sys.executable, "-u", str(driver)], cwd=tmp_path, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, timeout=300, **OWN_TERMINAL,
     )  # fmt: skip
-    folder = None
-    for line in process.stdout:
-        if found := re.match(r"Recording in (\S+)", line):
-            folder = ROOT / found[1]
-        if "01-low  started" in line:
-            break
-    assert folder, "the rehearsal did not start"
-    # The agent is at work once the gateway has logged a call.
-    log = folder / "trials" / "01-low" / "gateway.jsonl"
-    assert wait_until(lambda: log.exists() and '"event": "listening"' in log.read_text(encoding="utf-8"))
-    yield process, folder
-    process.kill()
-    process.communicate()
-    shutil.rmtree(folder)
-
-
-@pytest.mark.skipif(os.name == "nt", reason="sends a POSIX signal")
-def test_ctrl_c_ends_the_trial_and_cleans_up(environment, rehearsal):
-    process, folder = rehearsal
-    process.send_signal(signal.SIGINT)
-    output, _ = process.communicate(timeout=60)
-    assert process.returncode == 3 and "Stopped: ModelLab was interrupted" in output
+    assert ended.returncode == 3 and "Stopped: ModelLab was interrupted" in ended.stdout, ended.stdout
+    assert "Traceback" not in ended.stdout and "warning" not in ended.stdout
+    [folder] = runs.iterdir()
     trials = json.loads((folder / "results.json").read_text(encoding="utf-8"))["trials"]
     assert [trial["state"] for trial in trials] == ["interrupted", *["not_started"] * 5]
-    assert "Traceback" not in output
+    log = (folder / "trials" / "01-low" / "gateway.jsonl").read_text(encoding="utf-8").splitlines()
+    assert json.loads(log[-1])["event"] == "closed"  # ModelLab ended the gateway, not the Ctrl+C
+    [name] = re.findall(r"Trial: (\S+)", ended.stdout)
+    assert leftovers(name) == []
 
 
 def test_nothing_can_be_spent_after_modellab_has_been_killed(environment, tmp_path):
