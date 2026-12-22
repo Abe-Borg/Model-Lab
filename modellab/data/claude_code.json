@@ -1,0 +1,9 @@
+{
+  "about": "Claude Code versions ModelLab has been tried with. The hashes are dist.integrity from the npm registry.",
+  "versions": {
+    "2.1.355": {
+      "x64": "sha512-CSrXimA9mQr3AwlocgHq2Z0lIgEx23ISql434RXyrbVCVShcg5UWKJc0whjK9r5rrqsnTHjNV8lUPGOm6u+tjQ==",
+      "arm64": "sha512-gNPofWp8akdE9/EkbIW+KE+Ib1lLcmmFZ0DatuU1LU4JxlPlVY8omN4Oxq/JfhqzUgCao64spdrxzQCP3jqxag=="
+    }
+  }
+}
