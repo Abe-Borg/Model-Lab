@@ -199,8 +199,9 @@ def api_access():
     key = os.environ.get(KEY, "").strip()
     if not key:
         raise ModelLabError(
-            f'set {KEY} to an API key from the Claude Console. PowerShell: $env:{KEY} = "sk-ant-..."; '
-            f"macOS and Linux: export {KEY}=sk-ant-..."
+            f"{KEY} is not set. It needs an API key from the Claude Console. To enter one without leaving it in the "
+            f'history of the terminal, use $env:{KEY} = Read-Host "API key" in PowerShell, or '
+            f"read -rs {KEY} && export {KEY} on macOS and Linux"
         )
     if not re.fullmatch(r"sk-ant-api\S+", key):
         raise ModelLabError(

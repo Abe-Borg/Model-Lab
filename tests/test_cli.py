@@ -49,7 +49,7 @@ def test_the_authorization_must_cover_one_trial_of_each_arm(run, monkeypatch, am
 
 def test_authorization_without_a_key_does_nothing(run):
     code, _, errors = run("--authorize-usd", "18")
-    assert code == 1 and f"set {cli.KEY}" in errors
+    assert code == 1 and f"{cli.KEY} is not set" in errors
 
 
 @pytest.mark.parametrize("key", ["sk-ant-oat01-a-subscription-token", "something else"])
@@ -63,7 +63,7 @@ def test_only_api_keys_are_accepted_and_a_wrong_one_is_not_repeated(run, monkeyp
 def test_the_usual_api_key_variable_is_never_used(run, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_KEY)
     code, _, errors = run("--authorize-usd", "18")
-    assert code == 1 and f"set {cli.KEY}" in errors
+    assert code == 1 and f"{cli.KEY} is not set" in errors
 
 
 def test_old_prices_cannot_support_a_limit(run, monkeypatch):
