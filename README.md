@@ -35,7 +35,7 @@ right from wrong. The first time takes a few minutes, mostly for downloads.
 py -m modellab rehearse experiments\low-vs-medium.toml
 ```
 
-This runs the whole experiment in about three minutes, with the real Claude Code but a script in the model's
+This runs the whole experiment in two to three minutes, with the real Claude Code but a script in the model's
 place. Six scripted agents do on purpose what real ones do by accident: one does the job, the others claim
 success for wrong work, never finish, run out of budget, stop early, and crash. Open the `report.html` that is
 named at the end to see how each of them is reported.

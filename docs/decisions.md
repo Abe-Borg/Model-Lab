@@ -13,14 +13,15 @@ has an adapter for Claude Code, and can verify in a separate environment. What i
 
 - It has no reservation before a call and no limit for a whole experiment. Claude Code's own `--max-budget-usd`,
   which it can set, is checked after money has been spent.
-- The real API key goes into the agent's container.
-- It installs 239 packages (354 MB), changes quickly before its 1.0, sends telemetry unless `HARBOR_TELEMETRY`
-  turns it off, and makes no promise about Windows.
+- With Docker on your own computer, the real API key goes into the agent's container. Only its hosted service has
+  a way to keep the key out.
+- It installs 115 packages (354 MB), changes quickly before its 1.0, and sends telemetry unless
+  `HARBOR_TELEMETRY` turns it off.
 
 **[Inspect AI](https://inspect.aisi.org.uk/) 0.3.298 with inspect-swe 0.3.6** (MIT) keeps the key outside the
 container. But it checks its cost limit only after a call, and its bridge takes requests apart and builds them
-anew. Cache settings, beta features and effort for single turns get lost on the way, so the agent under test
-would no longer be the agent that people use.
+anew. Cache settings and the effort of single messages get lost on the way, and so do beta features unless each
+one is listed. The agent under test would no longer be the agent that people use.
 
 Both gaps are at the centre of what ModelLab has to guarantee. What is left when they are filled is small,
 because ModelLab does not rebuild a sandbox: Docker isolates, pytest checks, and Claude Code is the agent. For
