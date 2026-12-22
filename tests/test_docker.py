@@ -74,7 +74,12 @@ def test_a_rehearsal_reports_every_kind_of_ending_for_what_it_is(tmp_path, monke
         "crashes": ("agent_error", "fail", None),
     }
     assert [name for name, trial in trials.items() if trial["success"]] == ["does the job, after a retry"]
-    assert trials["does the job, after a retry"]["agent"]["retries"] == [{"status": 529, "error": "overloaded"}]
+    # It has to repeat its first call. Then it opens a PDF, so that tokens have to be counted, and the first count fails.
+    retried = trials["does the job, after a retry"]
+    assert retried["agent"]["retries"] == [{"status": 529, "error": "overloaded"}] * 2
+    log = (folder / "trials" / retried["id"] / "gateway.jsonl").read_text(encoding="utf-8")
+    events = [json.loads(line)["event"] for line in log.splitlines()]
+    assert events.count("count_failed") == 1 and events.count("counted") == 4
     assert trials["never finishes"]["spending"]["upper_usd"] > trials["never finishes"]["spending"]["measured_usd"]
     assert 0 < trials["runs out of budget"]["spending"]["upper_usd"] <= BENCHMARK.limits.usd
 

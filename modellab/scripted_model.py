@@ -50,8 +50,12 @@ def run_tests():
     return {"tools": [("Bash", {"command": "python -m pytest -q", "description": "Run the tests"})]}
 
 
-def scripts(correct, wrong, partial):
-    """The behaviours a rehearsal goes through. Each argument maps file names to contents."""
+def scripts(correct, wrong, partial, document=None):
+    """The behaviours a rehearsal goes through. The first three arguments map file names to contents.
+
+    The document is a PDF or an image in the project, if it has one. Once the agent has opened it, the gateway
+    needs a token count for every call. The first of these counts fails, as any call to the API can.
+    """
     read_first = {
         "tools": [
             ("Read", {"file_path": f"/work/project/{name}"})
@@ -59,9 +63,11 @@ def scripts(correct, wrong, partial):
             if "tests/" not in name
         ]
     }
+    open_document = [{"tools": [("Read", {"file_path": f"/work/project/{document}"})]}] if document else []
     return {
         "does the job, after a retry": [
-            {**look_around(), "errors_first": 1}, read_first, write(correct), run_tests(), {"text": DONE},
+            {**look_around(), "errors_first": 1}, *open_document, {**read_first, "errors_first": 1},
+            write(correct), run_tests(), {"text": DONE},
         ],
         "claims success but is wrong": [look_around(), read_first, write(wrong), run_tests(), {"text": DONE}],
         "never finishes": [look_around(), read_first, write(partial), {"hang": True}],
@@ -104,8 +110,6 @@ class Handler(BaseHTTPRequestHandler):
         size = int(self.headers["content-length"])
         body = json.loads(self.rfile.read(size))
         prompt_tokens = size // 4
-        if self.path.startswith("/v1/messages/count_tokens"):
-            return self.answer(200, {"input_tokens": prompt_tokens})
         turn = sum(message["role"] == "assistant" for message in body["messages"])
         step = self.script[min(turn, len(self.script) - 1)]
         with self.lock:
@@ -114,6 +118,8 @@ class Handler(BaseHTTPRequestHandler):
         if failed < step.get("errors_first", 0):
             error = {"type": "overloaded_error", "message": "Overloaded (scripted)"}
             return self.answer(529, {"type": "error", "error": error})
+        if self.path.startswith("/v1/messages/count_tokens"):
+            return self.answer(200, {"input_tokens": prompt_tokens})
         if step.get("hang"):
             time.sleep(3600)
         self.stream(body, step, number, prompt_tokens, turn)

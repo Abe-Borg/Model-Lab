@@ -21,7 +21,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import ModelLabError, __version__, budget, claude_code, containers, freeze, pricing, scripted_model, verify
-from .gateway import same_model
+from .gateway import PASSING_API_TROUBLE, same_model
 
 HERE = Path(__file__).parent
 FORMAT = 1
@@ -44,7 +44,6 @@ STATES = {
 }
 # These say nothing about the agent, so they are shown but not counted for or against it.
 NOT_THE_AGENT = {"api_error", "metering_stop", "treatment_error", "infrastructure_error", "interrupted", "not_started"}
-PASSING_API_TROUBLE = {429, 500, 502, 503, 504, 529}
 
 
 def now():
@@ -317,7 +316,10 @@ class Run:
         correct = next(item for item in known if not item.fails)
         wrong = max(known, key=lambda item: len(item.fails))
         partial = min(known, key=lambda item: abs(len(item.fails) - len(unfixed.fails) / 2))
-        return scripted_model.scripts(changed(correct), changed(wrong), changed(partial))
+        documents = [path for path in self.fixture if path.lower().endswith((".pdf", ".png", ".jpg", ".jpeg"))]
+        return scripted_model.scripts(
+            changed(correct), changed(wrong), changed(partial), document=min(documents, default=None)
+        )
 
     def settings(self, trial, token):
         """What the gateway of one trial is told, over its standard input."""

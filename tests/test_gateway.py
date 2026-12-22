@@ -42,11 +42,16 @@ STOP = {"type": "message_stop"}
 GOOD = sse(start(), TEXT, END, STOP)
 
 
+NOT_COUNTED = {"type": "error", "error": {"type": "invalid_request_error", "message": "Cannot count this"}}
+OVERLOADED = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+
+
 class FakeApi:
     """Answers with whatever the test puts in "answer": a function that is given the request handler."""
 
     def __init__(self):
         self.requests, self.count, self.answer = [], 100, lambda handler: self.stream(handler, GOOD)
+        self.count_trouble = []  # functions like "answer", for the first requests to count tokens
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -59,7 +64,9 @@ class FakeApi:
                 body = self.rfile.read(int(self.headers["content-length"]))
                 api.requests.append((self.path, dict(self.headers), body))
                 if self.path.startswith("/v1/messages/count_tokens"):
-                    status, answer = (200, {"input_tokens": api.count}) if api.count else (400, {"error": {}})
+                    if api.count_trouble:
+                        return api.count_trouble.pop(0)(self)
+                    status, answer = (200, {"input_tokens": api.count}) if api.count else (400, NOT_COUNTED)
                     api.json(self, status, answer)
                 else:
                     api.answer(self)
@@ -253,17 +260,71 @@ def test_a_long_prompt_is_counted_when_its_size_in_bytes_would_not_fit(api):
     assert len(api.calls) == 1
 
 
+PAGE = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}
+READ_A_PAGE = request(
+    messages=[{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [PAGE]}]}]
+)
+LONG = request(system=[{"type": "text", "text": "word " * 40_000}])  # as one token per byte, over $1
+
+
 def test_images_and_documents_need_a_count(api):
-    page = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}
-    body = request(
-        messages=[{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [page]}]}]
-    )
     client = Client(api)
-    assert client.post(body)[0].status == 200
+    assert client.post(READ_A_PAGE)[0].status == 200
     assert client.account()["calls"][0]["basis"] == "counted"
     api.count = None
-    assert client.post(body)[0].status == 402
-    assert client.account()["stopped"]["reason"] == "unpriceable"
+    assert client.post(READ_A_PAGE)[0].status == 402
+    stopped = client.account()["stopped"]
+    assert stopped["reason"] == "unpriceable" and "status 400: Cannot count this" in stopped["message"]
+    assert len(api.calls) == 1
+
+
+WEB_PAGE = b"<html>Try again later</html>"
+
+
+def web_page(handler, status):
+    """What a proxy in between may answer."""
+    handler.send_response(status)
+    handler.send_header("content-type", "text/html")
+    handler.send_header("content-length", str(len(WEB_PAGE)))
+    handler.end_headers()
+    handler.wfile.write(WEB_PAGE)
+
+
+def hang_up(handler):
+    handler.close_connection = True
+
+
+@pytest.mark.parametrize("body", [READ_A_PAGE, LONG], ids=["a document", "a long prompt"])
+@pytest.mark.parametrize(
+    "trouble, status, answer",
+    [
+        (lambda handler: FakeApi.json(handler, 529, OVERLOADED, retry_after="3"), 529, json.dumps(OVERLOADED).encode()),
+        (lambda handler: FakeApi.json(handler, 429, OVERLOADED, retry_after="3"), 429, json.dumps(OVERLOADED).encode()),
+        (lambda handler: web_page(handler, 503), 503, WEB_PAGE),
+        (hang_up, 502, json.dumps(gw.UNREACHABLE).encode()),
+    ],
+    ids=["overloaded", "too many requests", "a web page", "no answer"],
+)
+def test_when_counting_fails_for_the_moment_the_agent_can_try_again(api, trouble, status, answer, body):
+    api.count_trouble = [trouble]
+    client = Client(api, limit_usd=0.5)
+    response, data = client.post(body)
+    assert response.status == status and data == answer
+    assert response.headers["retry-after"] == ("3" if status in (429, 529) else None)
+    # Without a price nothing is sent, but the trial is not over.
+    totals = client.account(0)
+    assert api.calls == [] and totals["calls"] == [] and totals["stopped"] is None
+    assert client.post(body)[0].status == 200
+    assert client.account()["calls"][0]["basis"] == "counted"
+
+
+@pytest.mark.parametrize("body", [READ_A_PAGE, LONG], ids=["a document", "a long prompt"])
+def test_trying_to_count_again_does_not_get_around_the_limit(api, body):
+    api.count_trouble = [hang_up] * 3
+    api.count = 200_000  # at $5 per million more than $1
+    client = Client(api, limit_usd=0.5)
+    assert [client.post(body)[0].status for _ in range(5)] == [502, 502, 502, 402, 402]
+    assert api.calls == [] and client.account(0)["stopped"]["reason"] == "budget"
 
 
 @pytest.mark.parametrize(

@@ -15,6 +15,7 @@ free call, to show that the network, the key and the model work.
 Only the standard library is available here.
 """
 
+import contextlib
 import hmac
 import http.client
 import json
@@ -34,6 +35,8 @@ PORT = 8080
 MAX_BODY_BYTES = 32_000_000  # the API's own limit
 UPSTREAM_SILENCE_SECONDS = 600
 WAIT_FOR_CALLS_IN_FLIGHT_SECONDS = 300
+# Answers after which it makes sense to try again. Claude Code does so by itself.
+PASSING_API_TROUBLE = {429, 500, 502, 503, 504, 529}
 
 # Request fields whose effect on price is known. Anything else could cost more than was reserved.
 KNOWN_FIELDS = {
@@ -63,6 +66,14 @@ class Refusal(Exception):
     def __init__(self, reason, message):
         super().__init__(message)
         self.reason = reason
+
+
+class NotCounted(Exception):
+    """The API did not say how long a prompt is. Holds its answer, to pass on to the agent."""
+
+    def __init__(self, status, headers, body):
+        super().__init__(f"status {status}: {error_in(body).get('message')}")
+        self.status, self.headers, self.body = status, headers, body
 
 
 # --- What a request asks for -------------------------------------------------------------------------
@@ -241,28 +252,36 @@ class Gateway:
         return result
 
     def count_tokens(self, body, headers):
-        """Ask the API how long a prompt is, which is free. Returns None if it does not say."""
+        """Ask the API how long a prompt is, which is free. Raises NotCounted if it does not say."""
+        payload = json.dumps({key: body[key] for key in COUNTABLE_FIELDS if key in body}).encode()
         try:
             connection = self.connect(timeout=30)
             try:
-                payload = json.dumps({key: body[key] for key in COUNTABLE_FIELDS if key in body}).encode()
                 connection.request("POST", "/v1/messages/count_tokens", payload, self.forward_headers(headers))
                 response = connection.getresponse()
-                answer = json.loads(response.read())
-                if response.status == 200 and type(answer.get("input_tokens")) is int:
-                    self.emit("counted", prompt_tokens=answer["input_tokens"])
-                    return answer["input_tokens"]
-                self.emit("count_failed", status=response.status, error=short_error(answer))
+                answer = response.read()
             finally:
                 connection.close()
-        except (OSError, http.client.HTTPException, ValueError) as error:
+        except (OSError, http.client.HTTPException) as error:
             self.emit("count_failed", error=repr(error))
-        return None
+            raise NotCounted(502, {"content-type": "application/json"}, json.dumps(UNREACHABLE).encode()) from None
+        try:
+            tokens = json.loads(answer)["input_tokens"]
+        except (ValueError, TypeError, KeyError):
+            tokens = None
+        if response.status == 200 and type(tokens) is int:
+            self.emit("counted", prompt_tokens=tokens)
+            return tokens
+        self.emit("count_failed", status=response.status, error=error_in(answer))
+        raise NotCounted(response.status, response.headers, answer)
 
     # Paying for a call
 
     def reservation(self, body, size, headers):
-        """The most a call can cost, as (USD, prompt tokens assumed, how that number was found)."""
+        """The most a call can cost, as (USD, prompt tokens assumed, how that number was found).
+
+        Raises NotCounted if that depends on a token count that the API may still give when asked again.
+        """
 
         def price(prompt_tokens):
             return ceiling(
@@ -276,13 +295,16 @@ class Gateway:
         # One token per byte is far too high, but costs nothing to work out. Only ask when it matters.
         if by_size is not None and price(by_size) <= self.ledger.available():
             return price(by_size), by_size, "bytes"
-        counted = self.count_tokens(body, headers)
-        if counted is not None:
-            by_count = int(counted * COUNT_MARGIN) + HIDDEN_PROMPT_TOKENS
+        try:
+            by_count = int(self.count_tokens(body, headers) * COUNT_MARGIN) + HIDDEN_PROMPT_TOKENS
             return price(by_count), by_count, "counted"
-        if by_size is not None:
-            return price(by_size), by_size, "bytes"
-        raise Refusal("unpriceable", "the prompt holds images or documents and could not be counted")
+        except NotCounted as failure:
+            if failure.status in PASSING_API_TROUBLE:
+                raise
+            if by_size is not None:
+                return price(by_size), by_size, "bytes"
+            message = f"the prompt holds images or documents, and the API did not count its tokens ({failure})"
+            raise Refusal("unpriceable", message) from None
 
     def settle(self, call, reserved_usd, max_tokens, reader, outcome, **details):
         """Record what a call cost, or the most it can have cost if that is not known."""
@@ -326,9 +348,15 @@ class Gateway:
                 pass
 
 
-def short_error(answer):
-    error = answer.get("error") if isinstance(answer, dict) else None
-    return {key: str(value)[:300] for key, value in error.items()} if isinstance(error, dict) else None
+UNREACHABLE = {"type": "error", "error": {"type": "api_error", "message": "ModelLab could not reach the model API"}}
+
+
+def error_in(body):
+    """The error in an answer, shortened. A proxy in between may answer with a web page instead."""
+    try:
+        return {key: str(value)[:300] for key, value in json.loads(body)["error"].items()}
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return {"message": body[:300].decode("utf-8", "replace")}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -411,6 +439,8 @@ class Handler(BaseHTTPRequestHandler):
         except Refusal as refusal:
             gateway.stop(refusal.reason, str(refusal))
             return self.refuse(refusal.reason, str(refusal))
+        except NotCounted as answer:  # nothing was sent, and the agent may try again
+            return self.pass_on(answer.status, answer.headers, answer.body)
         gateway.emit(
             "call", call=call, request_class=request_class, model=body["model"], efforts=efforts(body),
             max_tokens=body["max_tokens"], request_bytes=len(data), cache_writes=cache_writes(body),
@@ -450,11 +480,8 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, http.client.HTTPException, ValueError) as error:
             details["error"] = repr(error)[:300]
             if "status" not in details:
-                message = "ModelLab could not reach the model API"
-                try:
-                    self.reply(502, {"type": "error", "error": {"type": "api_error", "message": message}})
-                except OSError:
-                    pass
+                with contextlib.suppress(OSError):
+                    self.reply(502, UNREACHABLE)
             self.close_connection = True
         finally:
             with gateway.lock:
@@ -466,19 +493,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def pass_on_error(self, response, details):
         body = response.read()
-        try:
-            details["error"] = short_error(json.loads(body))
-        except ValueError:
-            details["error"] = {"message": body[:300].decode("utf-8", "replace")}
-        self.send_response(response.status)
-        self.send_headers_from(response)
+        details["error"] = error_in(body)
+        self.pass_on(response.status, response.headers, body)
+
+    def pass_on(self, status, headers, body):
+        self.send_response(status)
+        self.pass_on_headers(headers)
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def pass_on_response(self, response, reader):
         self.send_response(200)
-        self.send_headers_from(response)
+        self.pass_on_headers(response.headers)
         self.send_header("transfer-encoding", "chunked")
         self.end_headers()
         while data := response.read1(65536):
@@ -487,8 +514,8 @@ class Handler(BaseHTTPRequestHandler):
         reader.close()
         self.wfile.write(b"0\r\n\r\n")
 
-    def send_headers_from(self, response):
-        for name, value in response.headers.items():
+    def pass_on_headers(self, headers):
+        for name, value in headers.items():
             if name.lower() not in CONNECTION_HEADERS:
                 self.send_header(name, value)
 
@@ -524,7 +551,8 @@ def main():
     gateway = Gateway(settings)
     if sys.argv[1:] == ["test"]:
         question = {"model": settings["model"], "messages": [{"role": "user", "content": "Hello"}]}
-        gateway.count_tokens(question, {"content-type": "application/json", "anthropic-version": "2023-06-01"})
+        with contextlib.suppress(NotCounted):  # the entry that it prints says why
+            gateway.count_tokens(question, {"content-type": "application/json", "anthropic-version": "2023-06-01"})
         return
     done = threading.Event()
 

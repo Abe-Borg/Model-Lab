@@ -42,7 +42,10 @@ Requests and answers pass through unchanged. The gateway knows the request field
 all others, so a new and possibly more expensive feature stops a trial instead of slipping past the limit.
 
 For most calls it assumes one token per byte of the request, which is far too high but costs nothing to find
-out. Only when that would not fit does it ask the API for a token count, which is free.
+out. When that would not fit, it asks the API for a token count, which is free. It also has to ask once the agent
+has opened a PDF or an image, whose size in bytes says nothing about its tokens. If the API is overloaded at that
+moment, the call is not sent, and the agent gets the API's error and tries again by itself. If the API cannot count
+the tokens at all, the trial ends.
 
 ## The agent ends, then the work is judged
 
@@ -101,6 +104,8 @@ ModelLab also tries out the isolation from the inside before every trial, instea
 The rehearsal replaces the model API with a script that answers in the API's own format. Claude Code, the
 containers, the gateway, the budget, the checks and the report are the real ones. Its scripted agents show
 every kind of failure, because a report that is only ever seen with good results cannot be trusted with bad ones.
+The script also does what real agents do and what is easy to forget, such as opening a drawing, and it lets one
+call and one token count fail on the way.
 
 ## Careful statistics
 
