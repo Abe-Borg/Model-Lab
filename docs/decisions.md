@@ -47,6 +47,15 @@ has opened a PDF or an image, whose size in bytes says nothing about its tokens.
 moment, the call is not sent, and the agent gets the API's error and tries again by itself. If the API cannot count
 the tokens at all, the trial ends.
 
+That last case would waste a trial's money, and those of the trials before it. So before a paid run ModelLab has the
+API count a request that is just like it: the real Claude Code makes it, with all its tools, settings and beta features,
+after it has opened a document that a script told it to open. A plain "Hello" would be counted without trouble and prove
+little.
+
+The gateway also writes down whose doing it was when a call failed: the API's, the agent's or ModelLab's. If the agent
+hangs up, the gateway ends the call too. Otherwise a silent API would keep the call open and its money reserved. When
+the API had been silent for four minutes, the failure is the API's, whoever hung up. Claude Code gives up after five.
+
 ## The agent ends, then the work is judged
 
 The checks are never in the agent's container, not even after it has ended. Only the files that the benchmark
@@ -66,6 +75,22 @@ would hide something. A trial that ran out of time is not a success, but its wor
 Trials that say nothing about the agent, such as those that an API outage ended, are left out of the rates.
 Counting them as failures would blame an arm for bad luck, and dropping them would hide that they happened. So
 they are listed with the reason.
+
+Some outages look like the agent's own failure. A call that broke off has to count at the most it can have cost,
+or the limit would not hold. With the settings of the first experiment, four such calls can end a trial for
+which $0.24 was measured and $3 was allowed. ModelLab keeps the limit, but asks what would have happened without
+these calls: if there had been money for the next one, the agent did not run out of it. For time there is no
+such clean test, because nobody can say what the agent would have done with the minutes it lost. The line is
+drawn at a tenth of the trial's time. Without a line, one repeated call of two seconds would excuse every
+timeout.
+
+A trial in which the model declines the task gets a state of its own. It is no failure of the work, because there is
+none, and no mistake in the experiment either. One such trial can be a false alarm of the API's safety checks, so the
+run goes on. After a second one it stops, because the comparison would lose more trials than it can spare. If the model
+declines a request, but does it when Claude Code asks again, the trial counts like any other.
+
+A trial in which the model was never called, or in which model and effort are not confirmed, never counts either. The
+first of these also stops the run, because the next trial would start in the same way.
 
 ## Checks have to prove themselves
 
@@ -106,6 +131,9 @@ containers, the gateway, the budget, the checks and the report are the real ones
 every kind of failure, because a report that is only ever seen with good results cannot be trusted with bad ones.
 The script also does what real agents do and what is easy to forget, such as opening a drawing, and it lets one
 call and one token count fail on the way.
+
+A rehearsal has as many trials as the experiment, so it cannot show everything. The tests with Docker play two more
+endings with the real Claude Code: a model that declines the task, and a connection that keeps breaking off.
 
 ## Careful statistics
 

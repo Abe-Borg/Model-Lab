@@ -19,7 +19,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import ModelLabError, freeze
+from . import ModelLabError, freeze, scripted_model
 
 HERE = Path(__file__).parent
 # Runs the gateway. The digest covers amd64 and arm64.
@@ -320,7 +320,7 @@ def create_gateway(name, network, *arguments):
 
 
 def try_gateway(settings):
-    """Make one free call the way a trial would. Returns None, or what went wrong."""
+    """Have the API count the tokens of settings["example"], the way a trial would. Returns None, or what went wrong."""
     name = f"modellab-{uuid.uuid4().hex[:12]}-test"
     try:
         create_gateway(name, "bridge", "test")
@@ -422,6 +422,10 @@ class TrialContainers:
         )  # fmt: skip
         copy_in(self.model, "/", {f"app/{name}": data for name, data in files.items()})
         docker("start", self.model)
+
+    def recorded_request(self):
+        """The agent's latest request to the scripted model, as {"headers", "body"}."""
+        return json.loads(copy_out(self.model, scripted_model.RECORDED).files["request.json"])
 
     def probe(self):
         """See from the inside what a container in the agent's position can reach."""

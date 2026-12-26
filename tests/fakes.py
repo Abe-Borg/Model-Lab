@@ -6,7 +6,7 @@ import shutil
 from conftest import ROOT
 from test_claude_code import SAMPLES
 
-from modellab import config, containers, freeze, runner
+from modellab import config, containers, freeze, runner, scripted_model
 from modellab.containers import Ended
 
 EXPERIMENT = config.load_experiment(ROOT / "experiments" / "low-vs-medium.toml")
@@ -27,19 +27,24 @@ def call(
     served="claude-opus-5-6",
     status=200,
     tokens=None,
+    at=None,
+    seconds=1.0,
+    stop_reason="end_turn",
+    request_class="main",
     **details,
 ):
-    """The gateway's two log entries for one model call."""
-    complete = outcome == "complete"
+    """The gateway's two log entries for one model call. If it is not complete, that is the API's doing."""
+    complete, began = outcome == "complete", 10.0 * number if at is None else at
     yield {
-        "event": "call", "call": number, "request_class": "main", "model": "claude-opus-5-6", "efforts": [effort],
+        "event": "call", "at": began, "call": number, "request_class": request_class, "model": "claude-opus-5-6", "efforts": [effort],
         "max_tokens": 32000, "cache_writes": "5m", "reserved_usd": 1.0,
     }  # fmt: skip
     yield {
-        "event": "result", "call": number, "outcome": outcome, "measured_usd": usd if complete else 0.0,
+        "event": "result", "at": began + seconds, "call": number, "outcome": outcome, "measured_usd": usd if complete else 0.0,
         "upper_usd": usd if complete else (1.0 if upper is None else upper), "us_only": False, "status": status,
         "tokens": {**NO_TOKENS, "output": 100, **(tokens or {})} if complete else None,
-        "served_model": served if complete else None, "stop_reason": "end_turn" if complete else None, **details,
+        "served_model": served if outcome in ("complete", "cut") else None, "stop_reason": stop_reason if complete else None,
+        "seconds": seconds, **({} if complete else {"broken_by": "api"}), **details,
     }  # fmt: skip
 
 
@@ -51,7 +56,9 @@ class Stage:
         self.trial, self.sample, self.ended, self.raises, self.before = trial, sample, ended, raises, before
         self.log = list(call(1, trial["effort"], usd)) if log is None else log
         if stopped:
-            self.log = [*self.log, {"event": "stopped", "reason": stopped, "message": f"because of {stopped}"}]
+            numbers = {"needed_usd": 0.75, "left_usd": 0.2} if stopped == "budget" else {}
+            why = {"reason": stopped, "message": f"because of {stopped}"}
+            self.log = [*self.log, {"event": "stopped", **why, **numbers}, {"event": "refused", **why}]
         self.isolation = isolation or containers.ISOLATED
         self.project, self.files, self.deleted, self.gateway_dies = project, files or {}, deleted, gateway_dies
 
@@ -83,12 +90,18 @@ class Stage:
         return freeze.digest(self.project or project)
 
     def run_agent(self, prompt, seconds, events, errors):
-        assert prompt == (BENCHMARK.folder / BENCHMARK.prompt).read_bytes() and seconds == BENCHMARK.limits.minutes * 60
+        assert prompt == (BENCHMARK.folder / BENCHMARK.prompt).read_bytes()
+        assert seconds == (
+            120 if self.trial.get("behaviour") == scripted_model.EXAMPLE else BENCHMARK.limits.minutes * 60
+        )
         shutil.copyfile(SAMPLES / f"{self.sample}.jsonl", events)
         errors.write_bytes(b"")
         if self.raises:
             raise self.raises
         return self.ended or Ended(exit_code=0, seconds=120.0)
+
+    def recorded_request(self):
+        return {"recorded with effort": self.settings["effort"]}
 
     def collect(self):
         kept = {name: data for name, data in self.given.items() if name not in self.deleted}

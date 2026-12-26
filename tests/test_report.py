@@ -49,6 +49,14 @@ def test_rates_only_use_trials_that_say_something_about_the_agent(mixed):
     assert low["not_counted"] == {"05-low": "api_error"} and medium["not_counted"] == {"06-medium": "not_started"}
 
 
+def test_a_trial_without_proof_of_its_model_and_effort_counts_neither_way(tmp_path):
+    log = [*call(1, "medium")]  # in a trial of the arm "low"
+    text, _, data = results(play(tmp_path, [{"log": log}]))
+    assert data["trials"][0]["treatment"]["confirmed"] is False
+    assert data["summary"]["arms"]["low"]["not_counted"] == {"01-low": "model and effort not confirmed"}
+    assert "01-low is not counted: model and effort not confirmed." in text
+
+
 def test_the_numbers_come_with_their_uncertainty(mixed):
     text, _, data = results(mixed)
     low = data["summary"]["arms"]["low"]

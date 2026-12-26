@@ -44,7 +44,7 @@ def load(folder):
 
 def counts(trial):
     """Whether a trial says something about the agent. If not, it is listed, but in no rate or average."""
-    return trial["state"] not in runner.NOT_THE_AGENT and trial["verdict"] in ("pass", "fail")
+    return reason_not_counted(trial) is None
 
 
 def interval(successes, trials):
@@ -130,9 +130,14 @@ def summarise(run, trials):
 
 
 def reason_not_counted(trial):
+    """Why a trial says nothing about the agent, or None if it does."""
     if trial["state"] in runner.NOT_THE_AGENT or trial["state"] == "running":
         return trial["state"]
-    return "not verified"
+    if trial["verdict"] not in ("pass", "fail"):
+        return "not verified"
+    if not trial["treatment"]["confirmed"]:
+        return "model and effort not confirmed"
+    return None
 
 
 def claimed_falsely(trial):
@@ -726,8 +731,8 @@ def reading(run):
         "One benchmark is one task. A result here says how these arms did on this task, not on programming in general.",
         (
             "A trial that was stopped still counts, and its work is still checked. Only trials that say nothing about "
-            "the agent are left out: those that ModelLab, Docker, the network or the API spoiled, and those that never "
-            "started. They are listed with the reason."
+            "the agent are left out: those that ModelLab, Docker, the network or the API spoiled, those in which the "
+            "model declined the task, and those that never started. They are listed with the reason."
         ),
         (
             "Cost is worked out from the token counts in the API's answers and the price list above. If a call broke "

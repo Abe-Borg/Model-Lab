@@ -9,8 +9,9 @@ trial ends. Everything it decides is printed as one JSON object per line.
     python -m modellab.gateway
 
 reads its settings as one line of JSON from standard input. It stops when standard input closes, so
-nothing can go on spending after ModelLab has exited or crashed. With "test" added, it only makes one
-free call, to show that the network, the key and the model work.
+nothing can go on spending after ModelLab has exited or crashed. With "test" added, it only asks the API
+to count the tokens of one example request, which is free. That shows whether the network, the key and the
+model work, and whether the API can count what the agent will send.
 
 Only the standard library is available here.
 """
@@ -20,6 +21,7 @@ import hmac
 import http.client
 import json
 import os
+import select
 import socket
 import ssl
 import sys
@@ -34,6 +36,9 @@ from .pricing import Unpriceable, ceiling, cost, tokens_from_usage
 PORT = 8080
 MAX_BODY_BYTES = 32_000_000  # the API's own limit
 UPSTREAM_SILENCE_SECONDS = 600
+# Claude Code gives up on a call after 300 seconds without a word from the API, and repeats it. A call that was silent
+# for this long has failed through the API, whoever hangs up first.
+SILENCE_IS_FAILURE_SECONDS = 240
 WAIT_FOR_CALLS_IN_FLIGHT_SECONDS = 300
 # Answers after which it makes sense to try again. Claude Code does so by itself.
 PASSING_API_TROUBLE = {429, 500, 502, 503, 504, 529}
@@ -61,11 +66,11 @@ CONNECTION_HEADERS = {
 
 
 class Refusal(Exception):
-    """A call that must not be made. Ends the trial for the given reason."""
+    """A call that must not be made. Ends the trial for the given reason. The numbers go into the log."""
 
-    def __init__(self, reason, message):
+    def __init__(self, reason, message, **numbers):
         super().__init__(message)
-        self.reason = reason
+        self.reason, self.numbers = reason, numbers
 
 
 class NotCounted(Exception):
@@ -74,6 +79,26 @@ class NotCounted(Exception):
     def __init__(self, status, headers, body):
         super().__init__(f"status {status}: {error_in(body).get('message')}")
         self.status, self.headers, self.body = status, headers, body
+
+
+class AgentGone(Exception):
+    """The agent hung up before it had the whole answer."""
+
+
+@contextlib.contextmanager
+def writing_to_the_agent():
+    """Tells a connection that the agent closed from one that the API closed. Both are an OSError."""
+    try:
+        yield
+    except OSError as error:
+        raise AgentGone(repr(error)) from None
+
+
+def has_hung_up(connection):
+    try:
+        return bool(select.select([connection], [], [], 0)[0]) and connection.recv(1, socket.MSG_PEEK) == b""
+    except (OSError, ValueError):  # ValueError: it is closed on this side already
+        return True
 
 
 # --- What a request asks for -------------------------------------------------------------------------
@@ -162,7 +187,7 @@ class ResponseReader:
     def __init__(self, streaming):
         self.streaming = streaming
         self.pending = b""
-        self.model = self.stop_reason = self.usage = self.error = None
+        self.model = self.stop_reason = self.stop_details = self.usage = self.error = None
         self.finished = False
 
     def feed(self, data):
@@ -176,15 +201,15 @@ class ResponseReader:
     def close(self):
         if not self.streaming:
             message = json.loads(self.pending)
-            self.model, self.stop_reason = message.get("model"), message.get("stop_reason")
-            self.usage, self.finished = message.get("usage"), True
+            self.model, self.usage, self.finished = message.get("model"), message.get("usage"), True
+            self._ended(message)
 
     def _event(self, event):
         kind = event.get("type")
         if kind == "message_start":
             self.model, self.usage = event["message"].get("model"), dict(event["message"].get("usage") or {})
         elif kind == "message_delta":
-            self.stop_reason = (event.get("delta") or {}).get("stop_reason") or self.stop_reason
+            self._ended(event.get("delta") or {})
             # Counts here are totals so far, not additions.
             news = {key: value for key, value in (event.get("usage") or {}).items() if value is not None}
             self.usage = {**(self.usage or {}), **news}
@@ -192,6 +217,18 @@ class ResponseReader:
             self.finished = True
         elif kind == "error":
             self.error = event.get("error") or {}
+
+    def _ended(self, end):
+        self.stop_reason = end.get("stop_reason") or self.stop_reason
+        self.stop_details = end.get("stop_details") or self.stop_details
+
+    @property
+    def refusal(self):
+        """What to say about an answer in which the model declined the request. None for any other answer."""
+        if self.stop_reason != "refusal":
+            return None
+        category = self.stop_details.get("category") if isinstance(self.stop_details, dict) else None
+        return "the model declined a request" + (f" ({str(category)[:50]})" if category else "")
 
 
 def same_model(served, requested):
@@ -211,6 +248,8 @@ class Gateway:
         self.lock = threading.Lock()
         self.calls = 0
         self.sockets = set()  # of calls in flight
+        self.finishing = False  # whether ModelLab is cutting them, because the trial is over
+        self.refusal = None  # what to say about it, if the model declined the agent's latest request
         self.started = time.monotonic()
 
     def emit(self, event, **details):
@@ -218,10 +257,10 @@ class Gateway:
         with self.lock:
             print(line, file=self.output, flush=True)
 
-    def stop(self, reason, message):
+    def stop(self, reason, message, **numbers):
         """End the trial: refuse every further call."""
         if self.ledger.closed is None and self.ledger.close(reason) == reason:
-            self.emit("stopped", reason=reason, message=message)
+            self.emit("stopped", reason=reason, message=message, **numbers)
 
     # Talking to the API
 
@@ -331,7 +370,8 @@ class Gateway:
         self.emit(
             "result", call=call, outcome=outcome, tokens=tokens, measured_usd=measured, upper_usd=upper,
             us_only=us_only, served_model=reader.model if reader else None,
-            stop_reason=reader.stop_reason if reader else None, **details,
+            stop_reason=reader.stop_reason if reader else None,
+            stop_details=reader.stop_details if reader else None, **details,
         )  # fmt: skip
         if problem:
             self.stop("metering", f"cannot measure spending: {problem}")
@@ -339,13 +379,17 @@ class Gateway:
             self.stop("treatment", f"{reader.model} answered, not {self.settings['model']}")
 
     def cut_calls_in_flight(self):
+        self.finishing = True
         with self.lock:
             sockets = list(self.sockets)
         for connected in sockets:
-            try:
-                connected.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+            cut(connected)
+
+
+def cut(connected):
+    """End a connection that another thread is reading from."""
+    with contextlib.suppress(OSError):
+        connected.shutdown(socket.SHUT_RDWR)
 
 
 UNREACHABLE = {"type": "error", "error": {"type": "api_error", "message": "ModelLab could not reach the model API"}}
@@ -428,16 +472,21 @@ class Handler(BaseHTTPRequestHandler):
                 body = parse(data)
             except (ValueError, RecursionError) as error:
                 raise Refusal("unpriceable", f"the request cannot be read: {error}") from None
+            if gateway.refusal and body.get("model") != gateway.settings["model"]:
+                # Claude Code goes on with another model by itself. That is not the model under test.
+                message = f"{gateway.refusal}, and Claude Code asked {body.get('model')} instead"
+                raise Refusal("refusal", message)
             check_request(body, request_class, gateway.settings)
             usd, prompt_tokens, basis = gateway.reservation(body, len(data), self.headers)
             with gateway.lock:
                 gateway.calls += 1
                 call = gateway.calls
             if not gateway.ledger.reserve(call, usd, WAIT_FOR_CALLS_IN_FLIGHT_SECONDS):
-                left = gateway.ledger.available()
-                raise Refusal("budget", f"the next call could cost ${usd:.4f} and ${max(left, 0):.4f} is left")
+                left = max(gateway.ledger.available(), 0.0)
+                message = f"the next call could cost ${usd:.4f} and ${left:.4f} is left"
+                raise Refusal("budget", message, needed_usd=usd, left_usd=left)
         except Refusal as refusal:
-            gateway.stop(refusal.reason, str(refusal))
+            gateway.stop(refusal.reason, str(refusal), **refusal.numbers)
             return self.refuse(refusal.reason, str(refusal))
         except NotCounted as answer:  # nothing was sent, and the agent may try again
             return self.pass_on(answer.status, answer.headers, answer.body)
@@ -453,19 +502,23 @@ class Handler(BaseHTTPRequestHandler):
         """Make one call. Returns (reader, outcome, details).
 
         Outcomes: complete, cut (started but did not finish), rejected (the API answered with an error),
-        not sent (no connection), lost (sent, but no answer).
+        not sent (no connection), lost (sent, but no answer). For all but the first, details["broken_by"] says
+        whose doing it was: the API's (or the network's on the way to it), the agent's, or ModelLab's.
         """
         gateway, began = self.gateway, time.monotonic()
         reader, outcome, details, connected = None, "not sent", {}, None
+        self.heard, over, gone = began, threading.Event(), threading.Event()
         connection = gateway.connect(UPSTREAM_SILENCE_SECONDS)
         try:
             connection.connect()
             connected = connection.sock  # http.client forgets it while a response is still arriving
             with gateway.lock:
                 gateway.sockets.add(connected)
+            threading.Thread(target=self.hang_up_with_the_agent, args=(connected, over, gone), daemon=True).start()
             outcome = "lost"
             connection.request("POST", self.path, data, gateway.forward_headers(self.headers))
             response = connection.getresponse()
+            self.heard = time.monotonic()
             details["status"] = response.status
             details["first_byte_seconds"] = round(time.monotonic() - began, 3)
             if response.status != 200:
@@ -477,6 +530,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.pass_on_response(response, reader)
                 if reader.error is None and reader.finished:
                     outcome = "complete"
+        except AgentGone as error:
+            details["error"] = str(error)[:300]
+            gone.set()
+            self.close_connection = True
         except (OSError, http.client.HTTPException, ValueError) as error:
             details["error"] = repr(error)[:300]
             if "status" not in details:
@@ -484,12 +541,32 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(502, UNREACHABLE)
             self.close_connection = True
         finally:
+            over.set()
             with gateway.lock:
                 gateway.sockets.discard(connected)
             connection.close()
         if reader and reader.error:
             details["error"] = {key: str(value)[:300] for key, value in reader.error.items()}
-        return reader, outcome, {**details, "seconds": round(time.monotonic() - began, 3)}
+        ended = time.monotonic()
+        if outcome != "complete":
+            silent = ended - self.heard >= SILENCE_IS_FAILURE_SECONDS
+            if silent or outcome == "rejected" or (reader and reader.error):  # nobody waits long after an error
+                details["broken_by"] = "api"
+            elif gateway.finishing:
+                details["broken_by"] = "modellab"
+            else:
+                details["broken_by"] = "agent" if gone.is_set() else "api"
+        return reader, outcome, {**details, "seconds": round(ended - began, 3)}
+
+    def hang_up_with_the_agent(self, connected, over, gone):
+        """End a call when the agent ends its side. Without this, a silent API would keep the call and its money."""
+        while not over.wait(0.25):
+            if has_hung_up(self.connection):
+                gone.set()
+                with self.gateway.lock:
+                    if connected in self.gateway.sockets:
+                        cut(connected)
+                return
 
     def pass_on_error(self, response, details):
         body = response.read()
@@ -507,12 +584,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.pass_on_headers(response.headers)
         self.send_header("transfer-encoding", "chunked")
-        self.end_headers()
+        with writing_to_the_agent():
+            self.end_headers()
         while data := response.read1(65536):
+            self.heard = time.monotonic()
             reader.feed(data)
-            self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+            self.note_refusal(reader)
+            with writing_to_the_agent():
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
         reader.close()
-        self.wfile.write(b"0\r\n\r\n")
+        self.note_refusal(reader)
+        with writing_to_the_agent():
+            self.wfile.write(b"0\r\n\r\n")
+
+    def note_refusal(self, reader):
+        """Remember it before the agent has the whole answer, because its next request can come at once."""
+        if reader.stop_reason and self.headers.get("x-claude-code-request-class", "main") == "main":
+            self.gateway.refusal = reader.refusal
 
     def pass_on_headers(self, headers):
         for name, value in headers.items():
@@ -550,9 +638,8 @@ def main():
     settings = json.loads(sys.stdin.readline())
     gateway = Gateway(settings)
     if sys.argv[1:] == ["test"]:
-        question = {"model": settings["model"], "messages": [{"role": "user", "content": "Hello"}]}
         with contextlib.suppress(NotCounted):  # the entry that it prints says why
-            gateway.count_tokens(question, {"content-type": "application/json", "anthropic-version": "2023-06-01"})
+            gateway.count_tokens(settings["example"]["body"], settings["example"]["headers"])
         return
     done = threading.Event()
 

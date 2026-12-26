@@ -127,13 +127,48 @@ def test_known_answers_are_only_reused_for_the_very_same_checks(monkeypatch):
             cli.controls(benchmark, lock, {"tag": "bad"}, fresh=False)
 
 
-def test_a_network_that_inspects_https_gets_a_hint(run, monkeypatch):
+@pytest.fixture
+def tried(monkeypatch):
+    """Gets to the last step before money is spent. Returns what the API was tried with, and what it answers."""
     monkeypatch.setenv(cli.KEY, FAKE_KEY)
-    monkeypatch.setattr(cli, "set_up", lambda experiment: ({}, freeze.verify_lock(experiment.benchmark)))
-    problem = "SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed')"
-    monkeypatch.setattr(containers, "try_gateway", lambda settings: problem)
+    prepared = {"agent": {"tag": "agent:1"}}
+    monkeypatch.setattr(cli, "set_up", lambda experiment: (prepared, freeze.verify_lock(experiment.benchmark)))
+
+    def examples(rehearsal, agent_image):
+        assert rehearsal.rehearsal and rehearsal.access == {} and agent_image == prepared["agent"]
+        return [{"example": arm.effort} for arm in rehearsal.experiment.arms]
+
+    monkeypatch.setattr(cli.runner.Run, "examples", examples)
+    settings, answers = [], []
+
+    def try_gateway(given):
+        settings.append(given)
+        return answers.pop(0)
+
+    monkeypatch.setattr(containers, "try_gateway", try_gateway)
+    return settings, answers
+
+
+def test_a_network_that_inspects_https_gets_a_hint(run, tried):
+    tried[1].append("SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed')")
     code, output, errors = run("--authorize-usd", "18")
     assert code == 1 and "MODELLAB_CA_FILE" in errors and FAKE_KEY not in output + errors
+
+
+def test_nothing_is_spent_unless_the_api_can_count_the_requests_of_every_arm(run, tried, monkeypatch):
+    settings, answers = tried
+    answers.extend([None, "status 400: context_management: Extra inputs are not permitted"])
+    monkeypatch.setattr(cli, "execute", lambda current, prepared: pytest.fail("this would have spent money"))
+    code, output, errors = run("--authorize-usd", "18")
+    assert code == 1 and "the model API cannot be used: status 400: context_management" in errors
+    assert [(given["effort"], given["example"]) for given in settings] == [
+        ("low", {"example": "low"}), ("medium", {"example": "medium"}),
+    ]  # fmt: skip
+    assert all(given["api_key"] == FAKE_KEY for given in settings) and FAKE_KEY not in output + errors
+
+    answers.extend([None, None])
+    monkeypatch.setattr(cli, "execute", lambda current, prepared: 0)
+    assert run("--authorize-usd", "18")[0] == 0
 
 
 def test_help_and_mistakes(capsys):
