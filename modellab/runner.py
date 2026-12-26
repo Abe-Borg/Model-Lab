@@ -131,15 +131,24 @@ def end_state(ended, spending, agent):
 
 
 def seconds_lost(calls):
-    """How long an agent spent on calls that failed through the API, and on waiting to repeat them."""
-    starts = [call["at"] - call.get("seconds", 0) for call in calls]
-    lost = until = 0.0
-    for number, call in enumerate(calls):
+    """How long an agent had nothing to do but wait for calls that failed through the API, and to repeat them.
+
+    Side requests do not count: they run next to the agent's own calls, and it does not wait for them.
+    """
+    main = [call for call in calls if call["request_class"] == "main"]
+    starts = [call["at"] - call.get("seconds", 0) for call in main]
+    failed, working = [], []
+    for number, call in enumerate(main):
         if call.get("broken_by") == "api":
-            begin = max(starts[number], until)
-            until = max(call["at"], until, *starts[number + 1 : number + 2])
-            lost += until - begin
-    return lost
+            failed.append((starts[number], max([call["at"], *starts[number + 1 : number + 2]])))
+        else:
+            working.append((starts[number], call["at"]))
+
+    def within(spans, begin, end):
+        return any(first <= begin and end <= last for first, last in spans)
+
+    moments = itertools.pairwise(sorted({moment for span in failed + working for moment in span}))
+    return sum(end - begin for begin, end in moments if within(failed, begin, end) and not within(working, begin, end))
 
 
 def treatment(spending, trial, model):

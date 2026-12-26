@@ -30,12 +30,13 @@ def call(
     at=None,
     seconds=1.0,
     stop_reason="end_turn",
+    request_class="main",
     **details,
 ):
     """The gateway's two log entries for one model call. If it is not complete, that is the API's doing."""
     complete, began = outcome == "complete", 10.0 * number if at is None else at
     yield {
-        "event": "call", "at": began, "call": number, "request_class": "main", "model": "claude-opus-5-6", "efforts": [effort],
+        "event": "call", "at": began, "call": number, "request_class": request_class, "model": "claude-opus-5-6", "efforts": [effort],
         "max_tokens": 32000, "cache_writes": "5m", "reserved_usd": 1.0,
     }  # fmt: skip
     yield {

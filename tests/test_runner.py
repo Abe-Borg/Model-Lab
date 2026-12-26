@@ -166,8 +166,14 @@ def test_an_agent_that_spent_its_money_itself_is_not_excused(tmp_path, broken):
         # Two at once are not lost twice
         ([*GOOD_CALL, *call(2, "low", at=100, seconds=100, outcome="cut"), *call(3, "low", at=110, seconds=90, outcome="cut"),
           *call(4, "low", at=200)], "timeout", "1200 s, 100 s of them lost to failed calls to the model API"),
+        # A side request that fails keeps nobody waiting, and neither does a call that fails while another one works
+        ([*call(1, "low", at=0, seconds=500), *call(2, "low", at=1, outcome="rejected", request_class="auxiliary"),
+          *call(3, "low", at=510)], "timeout", "1200 s"),
+        ([*call(1, "low", at=0, seconds=500), *call(2, "low", at=1, seconds=9, outcome="cut"), *call(3, "low", at=510)],
+         "timeout", "1200 s, 10 s of them lost to failed calls to the model API"),
     ],
-    ids=["none", "the agent hung up", "a little", "much", "again and again", "at the same time"],
+    ids=["none", "the agent hung up", "a little", "much", "again and again", "at the same time", "on the side",
+         "while others work"],
 )  # fmt: skip
 def test_time_lost_to_the_api_is_not_the_agents(tmp_path, log, state, detail):
     trial = records(play(tmp_path, [{"sample": "killed", "ended": TIMED_OUT, "log": log}]))[0]
