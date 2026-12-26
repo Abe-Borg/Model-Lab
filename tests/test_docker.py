@@ -13,9 +13,9 @@ import time
 
 import pytest
 from conftest import ROOT
-from fakes import BENCHMARK, EXPERIMENT, FIXTURE, KEY, LOCK
+from fakes import BENCHMARK, EXPERIMENT, FIXTURE, GOOD, KEY, LOCK, PREPARED, records
 
-from modellab import claude_code, cli, containers, runner, scripted_model
+from modellab import claude_code, cli, containers, gateway, report, runner, scripted_model
 
 pytestmark = pytest.mark.docker
 CACHE = ROOT / ".cache"
@@ -103,6 +103,45 @@ def test_a_rehearsal_reports_every_kind_of_ending_for_what_it_is(tmp_path, monke
     assert cli.main(["recheck", str(shorter), str(BENCHMARK.folder)]) == 0
     output = capsys.readouterr().out
     assert "01-low: pass before, pass now" in output and "02-medium: fail before, fail now" in output
+
+
+def test_trouble_with_the_model_is_not_held_against_the_agent(environment, tmp_path):
+    """The two endings that a rehearsal has no room for, as the real Claude Code brings them about."""
+    run = runner.Run(EXPERIMENT, LOCK, tmp_path / "run", rehearsal=True, say=lambda text: None)
+    declined, broken_off = scripted_model.DECLINED, scripted_model.BROKEN_OFF
+    for trial, behaviour in zip(run.trials, [broken_off, declined, declined]):
+        trial["behaviour"] = behaviour
+    host = containers.engine()
+    agent = claude_code.build_image(EXPERIMENT.harness_version, host["architecture"], environment, CACHE)
+    run.verify = lambda files: GOOD
+    run.prepare(**{**PREPARED, "host": host, "environment": environment, "agent": agent})
+    run.execute()
+    first, second, *_ = trials = records(run)
+    assert [trial["state"] for trial in trials] == ["api_error", *["model_refusal"] * 2, *["not_started"] * 3]
+    assert not any(report.counts(trial) for trial in trials)
+    assert f"the model declined the task in {second['id']} and {trials[2]['id']}" in run.record["stopped_because"]
+
+    # Each broken-off call counts at the most it can have cost, so the trial has to stop well before the limit is reached.
+    assert "calls that broke off had to be counted at up to" in first["detail"]
+    assert first["spending"]["outcomes"]["cut"] >= 3 and first["spending"]["outcomes"]["complete"] >= 2
+    assert any("Overloaded" in str(error) for error in first["spending"]["api_errors"])  # broke off in both ways
+    assert first["spending"]["measured_usd"] < 1 < first["spending"]["upper_usd"] <= BENCHMARK.limits.usd
+    # After a refusal Claude Code asks once more, and then turns to another model. That one was never called.
+    assert "the model declined a request (cyber), and Claude Code asked claude-" in second["detail"]
+    assert second["spending"]["stop_reasons"]["refusal"] == 2 and second["treatment"]["confirmed"]
+
+
+def test_the_requests_for_the_free_test_are_what_claude_code_really_sends(environment, tmp_path):
+    agent = claude_code.build_image(EXPERIMENT.harness_version, containers.engine()["architecture"], environment, CACHE)
+    examples = runner.Run(EXPERIMENT, LOCK, tmp_path / "run", rehearsal=True).examples(agent)
+    assert [gateway.efforts(example["body"]) for example in examples] == [["low"], ["medium"]]
+    for example in examples:
+        body, headers = example["body"], {name.lower(): value for name, value in example["headers"].items()}
+        assert body["model"] == EXPERIMENT.model and set(body) <= gateway.KNOWN_FIELDS
+        assert {tool["name"] for tool in body["tools"]} >= set(BENCHMARK.tools)
+        assert not gateway.is_text_only(body)  # it holds a document, so a trial needs the API to count it
+        assert "effort" in headers["anthropic-beta"] and headers["anthropic-version"]
+    assert list(tmp_path.iterdir()) == []
 
 
 CTRL_C = """
@@ -336,6 +375,7 @@ def test_the_free_test_call_explains_what_is_wrong(environment):
         "effort": "low",
         "limit_usd": 1,
         "prices": {},
+        "example": {"headers": {"anthropic-version": "2023-06-01"}, "body": {"model": "m", "messages": []}},
     }
     problem = containers.try_gateway(settings)
     assert "refused" in problem.lower() and KEY not in problem

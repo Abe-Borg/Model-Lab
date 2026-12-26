@@ -73,6 +73,11 @@ The $18 are the worst case, six trials of at most $3 each, not an estimate. With
 runs as many complete pairs as the amount covers. Ctrl+C stops a run at any time, and everything up to then is
 recorded.
 
+Before the first paid call, ModelLab makes a free test. For each configuration it lets the real Claude Code open a
+document of the project, with a script in the model's place, and records the request that Claude Code sends then. The
+API is asked to count the tokens of these requests, which costs nothing. If it cannot be reached, or turns down the
+key, the model or anything else in one of these requests, the run ends there, and nothing has been spent.
+
 Claude Opus 5.6 needs an organization that allows 30-day data retention. If yours has zero data retention, use
 another model, as described under [Changing the experiment](#changing-the-experiment).
 
@@ -99,9 +104,23 @@ it left alone what it was told to.
 | `completed` | The agent finished by itself | yes |
 | `timeout`, `budget_stop`, `turn_limit` | It reached a limit | yes, and it is no success |
 | `agent_error` | It ended with an error | yes, and it is no success |
-| `api_error` | The model API refused or failed | no, but it is listed |
+| `api_error` | The model API refused or failed, or its failures used up the trial's money or time | no, but it is listed |
+| `model_refusal` | The model declined the task | no, but it is listed |
 | `metering_stop`, `treatment_error` | A call could not be priced, or was not the model and effort under test | no, but it is listed |
-| `infrastructure_error`, `interrupted`, `not_started` | ModelLab, Docker or you ended it | no, but it is listed |
+| `infrastructure_error`, `interrupted`, `not_started` | ModelLab, Docker or you ended it, or Claude Code never called the model | no, but it is listed |
+
+After some of these endings, the next trial would only fail in the same way or waste money, so the whole run stops:
+`metering_stop`, `treatment_error`, `infrastructure_error`, an `api_error` that will not pass by itself, such as a
+rejected key, and a second `model_refusal`. After any other ending, the run goes on.
+
+**When the API fails.** An agent answers for how it used its money and time, but not for what failed calls took of them.
+If it reached the spending limit, but would have had the money for its next call without the calls that the API broke
+off, that is an `api_error`. So is a timeout if failed calls and the wait for them took more than a tenth of the time.
+Otherwise it stays a `timeout`, and the report says how many seconds were lost.
+
+**When the model declines.** The API can answer that the model declines a request. Claude Code then asks once more, and
+after that it turns to an older model by itself. The gateway stops that, because an older model's work would say nothing
+about the one under test.
 
 **What three trials can show.** Three successes out of three still allow for a true success rate of 44%, and
 even 3 of 3 against 0 of 3 happens by chance one time in ten. Three trials per configuration are enough to find
@@ -118,7 +137,7 @@ experiment file. The report always gives the interval, and says when a differenc
    inference. If that does not fit into what is left of the trial's limit, the call is not made and the trial
    ends.
 4. After the call, the reservation is replaced by the cost of the tokens that the API reported. If a call broke
-   off, the most it can have cost counts as spent.
+   off, the most it can have cost counts as spent. That can end a trial early, but it never lets one go past its limit.
 5. If a request has no known price, or an answer does not say what it cost, the trial and the run stop.
 6. A paid run does not start if the prices in `modellab/data/prices.json` were last checked over 90 days ago.
 7. The gateway only lives as long as ModelLab does. If ModelLab crashes, no further call can be made.

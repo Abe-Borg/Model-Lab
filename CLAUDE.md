@@ -47,12 +47,13 @@ ruff format modellab tests          # the code style; ruff is not in requirement
 | `modellab/claude_code.py` | the agent: package, command line, environment, reading its event stream |
 | `modellab/gateway.py` | runs in its own container; checks, pays for, passes on and measures every model call |
 | `modellab/budget.py`, `pricing.py` | reservations and totals; what tokens cost |
-| `modellab/scripted_model.py` | the model in a rehearsal, and its six behaviours |
+| `modellab/scripted_model.py` | the model in a rehearsal, its six behaviours, and three more for tests and for `Run.examples` |
 | `modellab/verify.py` | puts together what is judged, runs the checks, turns results into a verdict |
 | `modellab/report.py` | the comparison as HTML, JSON and text, made from the records alone |
 | `modellab/data/` | prices, and the hashes of known Claude Code versions |
 | `tests/fakes.py` | a stand-in for Docker that can play any ending of a trial |
 
+Before a paid run, `Run.examples` records what Claude Code really sends, and the API has to count it for free.
 A trial goes through `Run.run_trial`: start the gateway, probe the network, copy the project in and compare its
 hash, run the agent, collect its files, then `finish_trial` and `judge`.
 
@@ -62,6 +63,11 @@ hash, run the agent, collect its files, then `finish_trial` and `judge`.
   be stopped at any moment, and the record has to be true at each of them.
 - Claude Code repeats a request after most errors, but not after a 402 with `x-should-retry: false`. That is why
   the gateway refuses calls this way.
+- What Claude Code 2.1.355 does when a call goes wrong, found by trying it: after a dropped connection it repeats the
+  request; after an `error` event inside a stream it repeats it without streaming; after 300 silent seconds it hangs up
+  and repeats it; after `stop_reason: refusal` it repeats it once and then asks an older model.
+- `broken_by` in the gateway's log says who ended a failed call. `end_state` relies on it, so that the API's trouble is
+  never charged to the agent, and the agent's own failure is never excused.
 - `CLAUDE_CODE_EFFORT_LEVEL` overrides `--effort`. The gateway checks the effort that is really sent.
 - Dockerfiles have to build without buildx, which some Docker Engines lack: no `COPY --chmod`, no `RUN --mount`.
   The Windows job in GitHub Actions has no buildx, so it notices.

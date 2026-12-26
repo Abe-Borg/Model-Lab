@@ -5,7 +5,7 @@ from collections import Counter
 
 import pytest
 from conftest import EXPERIMENT_FILE
-from fakes import BAD, EXPERIMENT, FIXTURE, GOOD, KEY, LOCK, call, judgement, play, records
+from fakes import BAD, EXPERIMENT, FIXTURE, GOOD, KEY, LOCK, Stage, call, judgement, play, records
 from test_claude_code import SAMPLES
 
 from modellab import ModelLabError, config, containers, freeze, report, runner, verify
@@ -83,6 +83,133 @@ def test_every_kind_of_ending_is_told_apart(tmp_path, stage, state, detail):
     assert trial["state"] == state and detail in trial["detail"]
     assert trial["success"] is (state == "completed")
     assert trial["verdict"] == "pass" and trial["judgement"]["points"] == 100  # its work is judged all the same
+
+
+# --- What is not the agent's doing -------------------------------------------------------------------
+
+GOOD_CALL, TIMED_OUT = [*call(1, "low")], Ended(143, 1200.0, timed_out=True)
+BROKEN_CALLS = [event for number in (2, 3) for event in call(number, "low", outcome="cut", upper=0.7)]
+
+
+def the_first_of(run):
+    """The first trial of a run, after checking that it is listed, but neither for nor against the agent."""
+    [trial, *_], data = records(run), report.summarise(*report.load(run.folder))
+    [arm] = [arm for arm in data["arms"].values() if trial["id"] in arm["not_counted"]]
+    assert (arm["counted"], arm["planned"]) == (arm["planned"] - len(arm["not_counted"]), 3)
+    return trial
+
+
+def test_a_trial_in_which_the_model_was_never_called_is_no_failure_of_the_agent(tmp_path):
+    for number, ended in enumerate([Ended(1, 0.4), Ended(0, 0.4), TIMED_OUT]):
+        run = play(tmp_path, [{"sample": "killed", "ended": ended, "log": []}], name=str(number))
+        trial = the_first_of(run)
+        assert trial["state"] == "infrastructure_error"
+        assert trial["detail"] == f"Claude Code never got to call the model: exit code {ended.exit_code}"
+        assert trial["id"] in run.record["stopped_because"]  # the next trial would end in the same way
+        assert [trial["state"] for trial in records(run)[1:]] == ["not_started"] * 5
+
+
+def test_a_limit_too_low_for_a_single_call_says_nothing_about_the_agent(tmp_path):
+    run = play(tmp_path, [{"sample": "refused-by-gateway", "ended": STOPPED, "log": [], "stopped": "budget"}])
+    trial = the_first_of(run)
+    assert trial["state"] == "infrastructure_error" and "because of budget" in trial["detail"] and not run.finished
+
+
+@pytest.mark.parametrize("ended", [TIMED_OUT, STOPPED])
+def test_a_model_that_never_answered_was_not_tested(tmp_path, ended):
+    run = play(tmp_path, [{"sample": "killed", "ended": ended, "log": [*call(1, "low", outcome="lost")]}])
+    trial = the_first_of(run)
+    assert trial["state"] == "api_error" and "the model never answered" in trial["detail"] and run.finished
+
+
+def test_money_lost_in_calls_that_broke_off_is_not_the_agents(tmp_path):
+    # The next call can cost $0.75 and $0.20 is left. Without the broken calls, $1.60 would be.
+    stage = {"sample": "refused-by-gateway", "ended": STOPPED, "stopped": "budget", "log": GOOD_CALL + BROKEN_CALLS}
+    run = play(tmp_path, [stage])
+    trial = the_first_of(run)
+    assert trial["state"] == "api_error"
+    assert trial["detail"] == "because of budget, because 2 model calls that broke off had to be counted at up to $1.40"
+    # The limit is as strict as before, and the next trial can go better.
+    assert trial["spending"]["upper_usd"] == pytest.approx(0.1 + 2 * 0.7) and run.spent == pytest.approx(1.5 + 5 * 0.1)
+    assert run.finished
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"upper": 0.5},  # with $0.70 left instead of $0.20, the next call would not have fitted either
+        {"upper": 0.7, "broken_by": "agent"},
+        {"upper": 0.7, "broken_by": "modellab"},
+        {"upper": 0.0, "outcome": "rejected"},
+    ],
+    ids=["too little to matter", "the agent hung up", "ModelLab hung up", "errors cost nothing"],
+)
+def test_an_agent_that_spent_its_money_itself_is_not_excused(tmp_path, broken):
+    log = [*GOOD_CALL, *call(2, "low", **{"outcome": "cut", **broken})]
+    run = play(tmp_path, [{"sample": "refused-by-gateway", "ended": STOPPED, "stopped": "budget", "log": log}])
+    assert records(run)[0]["state"] == "budget_stop" and report.counts(records(run)[0])
+
+
+@pytest.mark.parametrize(
+    ("log", "state", "detail"),
+    [
+        ([*call(1, "low", seconds=1100)], "timeout", "1200 s"),
+        ([*GOOD_CALL, *call(2, "low", at=90, seconds=1100, outcome="cut", broken_by="agent")], "timeout", "1200 s"),
+        # The call itself, and the wait until the next one
+        ([*GOOD_CALL, *call(2, "low", at=100, seconds=20, outcome="cut"), *call(3, "low", at=130)],
+         "timeout", "1200 s, 30 s of them lost to failed calls to the model API"),
+        ([*GOOD_CALL, *call(2, "low", at=100, seconds=100, outcome="cut"), *call(3, "low", at=230)],
+         "api_error", "1200 s, 130 s of them lost to failed calls to the model API"),
+        ([*GOOD_CALL, *call(2, "low", at=100, seconds=5, outcome="rejected"),
+          *call(3, "low", at=140, seconds=300, outcome="lost"), *call(4, "low", at=441)],
+         "api_error", "1200 s, 341 s of them lost to failed calls to the model API"),
+        # Two at once are not lost twice
+        ([*GOOD_CALL, *call(2, "low", at=100, seconds=100, outcome="cut"), *call(3, "low", at=110, seconds=90, outcome="cut"),
+          *call(4, "low", at=200)], "timeout", "1200 s, 100 s of them lost to failed calls to the model API"),
+    ],
+    ids=["none", "the agent hung up", "a little", "much", "again and again", "at the same time"],
+)  # fmt: skip
+def test_time_lost_to_the_api_is_not_the_agents(tmp_path, log, state, detail):
+    trial = records(play(tmp_path, [{"sample": "killed", "ended": TIMED_OUT, "log": log}]))[0]
+    assert (trial["state"], trial["detail"]) == (state, detail)
+    assert report.counts(trial) is (state == "timeout")
+
+
+def test_an_agent_that_gave_up_on_the_api_did_not_fail(tmp_path):
+    stage = {"sample": "killed", "ended": STOPPED, "log": [*GOOD_CALL, *call(2, "low", outcome="cut")]}
+    run = play(tmp_path, [stage])
+    trial = the_first_of(run)
+    assert trial["state"] == "api_error" and "the last call to the model API broke off" in trial["detail"]
+    assert run.finished
+    # If the API works again before the agent ends, the end is the agent's own doing.
+    stage["log"] = [*stage["log"], *call(3, "low")]
+    assert records(play(tmp_path, [stage], name="again"))[0]["state"] == "agent_error"
+
+
+DECLINED = {"sample": "refused-by-gateway", "ended": STOPPED, "stopped": "refusal"}
+
+
+@pytest.mark.parametrize("stage", [DECLINED, {"log": [*call(1, "low", stop_reason="refusal")]}])
+def test_a_model_that_declines_the_task_has_not_failed_at_it(tmp_path, stage):
+    run = play(tmp_path, [stage])
+    assert the_first_of(run)["state"] == "model_refusal"
+    assert (
+        run.finished and [trial["state"] for trial in records(run)[1:]] == ["completed"] * 5
+    )  # it may not do so again
+
+
+def test_a_refusal_that_was_overcome_changes_nothing(tmp_path):
+    log = [*call(1, "low", stop_reason="refusal"), *call(2, "low")]
+    assert records(play(tmp_path, [{"log": log}]))[0]["success"]
+
+
+def test_the_run_stops_when_the_model_declines_again(tmp_path):
+    run = play(tmp_path, [{}, DECLINED, {}, DECLINED])
+    assert [trial["state"] for trial in records(run)] == [
+        "completed", "model_refusal", "completed", "model_refusal", "not_started", "not_started",
+    ]  # fmt: skip
+    first, second = (trial["id"] for trial in records(run) if trial["state"] == "model_refusal")
+    assert f"the model declined the task in {first} and {second}" in run.record["stopped_because"]
 
 
 def test_a_claim_is_not_a_success(tmp_path):
@@ -164,6 +291,17 @@ def test_a_busy_api_does_not_stop_the_run(tmp_path, monkeypatch):
     assert run.finished and [trial["state"] for trial in records(run)] == ["api_error", *["completed"] * 5]
 
 
+def test_a_refusal_by_the_gateway_is_told_from_one_by_the_api(tmp_path):
+    """Both reach Claude Code as a status 402. When the API itself wants money, no further trial can work."""
+    lines = (SAMPLES / "refused-by-gateway.jsonl").read_text(encoding="utf-8")
+    assert json.loads(lines.splitlines()[-1])["api_error_status"] == 402
+    stage = {"sample": "refused-by-gateway", "ended": STOPPED, "log": [*GOOD_CALL, *BROKEN_CALLS]}
+    run = play(tmp_path, [stage])
+    assert records(run)[0]["state"] == "api_error" and not run.finished
+    run = play(tmp_path, [{**stage, "stopped": "budget"}], name="ours")
+    assert records(run)[0]["state"] == "api_error" and run.finished
+
+
 def test_ctrl_c_is_recorded_and_nothing_disappears(tmp_path):
     run = play(tmp_path, [{}, {"raises": KeyboardInterrupt(), "sample": "killed"}])
     trials = records(run)
@@ -211,6 +349,51 @@ def test_nothing_from_a_container_can_control_the_terminal(tmp_path, stage):
     assert "a [2Jb  [1/6] 01-low  completed" in printed
     assert "\n[1/6] 01-low  completed" not in printed
     assert all(letter.isprintable() for letter in printed.replace("\n", ""))
+
+
+# --- Before the first trial --------------------------------------------------------------------------
+
+
+def recording(tmp_path, *plays):
+    """What a run would try the API with, from trials that end as described."""
+    run = runner.Run(EXPERIMENT, LOCK, tmp_path / "run", access={"api_key": KEY}, rehearsal=True)
+    plays, run.stages = iter(plays), []
+
+    def open_containers(trial):
+        run.stages.append(Stage(trial, **next(plays, {})))
+        return run.stages[-1]
+
+    run.open_containers = open_containers
+    return run, lambda: run.examples({"tag": "agent:1"})
+
+
+def test_requests_are_recorded_for_each_arm_without_the_key_and_without_a_trace(tmp_path):
+    run, examples = recording(tmp_path)
+    assert examples() == [{"recorded with effort": "low"}, {"recorded with effort": "medium"}]
+    for stage in run.stages:
+        assert stage.settings["upstream"] == "http://model:8081" and KEY not in json.dumps(stage.settings)
+        assert stage.settings["limit_usd"] == EXPERIMENT.benchmark.limits.usd and stage.given == FIXTURE
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_only_a_rehearsal_records_requests(tmp_path):
+    with pytest.raises(ModelLabError, match="only a rehearsal"):
+        runner.Run(EXPERIMENT, LOCK, tmp_path / "run", access={"api_key": KEY}).examples({"tag": "agent:1"})
+
+
+@pytest.mark.parametrize(
+    ("stage", "problem"),
+    [
+        ({"sample": "killed", "ended": Ended(1, 0.4), "log": []}, "never got to call the model: exit code 1"),
+        ({"stopped": "treatment", "ended": STOPPED}, "treatment_error: because of treatment"),
+        ({"stopped": "unpriceable", "ended": STOPPED}, "metering_stop: because of unpriceable"),
+    ],
+)
+def test_an_agent_that_does_not_work_is_noticed_before_money_is_spent(tmp_path, stage, problem):
+    run, examples = recording(tmp_path, {}, stage)
+    with pytest.raises(ModelLabError, match="does not work with effort medium") as trouble:
+        examples()
+    assert problem in str(trouble.value)
 
 
 # --- Checking again ----------------------------------------------------------------------------------

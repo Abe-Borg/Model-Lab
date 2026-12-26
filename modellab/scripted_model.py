@@ -14,8 +14,10 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 PORT = 8081
+RECORDED = "/tmp/modellab-recorded"  # a folder in the container, for the agent's latest request
 DONE = "The fix is in place and the tests pass.\n\nSTATUS: COMPLETE"
 # In the order trials get them, so that even a short rehearsal shows the endings that matter most.
 BEHAVIOURS = (
@@ -26,6 +28,9 @@ BEHAVIOURS = (
     "stops early and says so",
     "crashes",
 )
+EXAMPLE = "opens a document"  # not in a rehearsal: this is how a request is recorded; see Run.examples
+# Not in a rehearsal either, which has as many trials as the experiment. The tests play these.
+DECLINED, BROKEN_OFF = "is declined by the model", "keeps losing the connection"
 
 
 # --- Scripts -----------------------------------------------------------------------------------------
@@ -85,6 +90,9 @@ def scripts(correct, wrong, partial, document=None):
             look_around(), read_first,
             {"tools": [("Bash", {"command": "kill -9 $PPID", "description": "Crash the agent"})]},
         ],
+        EXAMPLE: [*(open_document or [look_around()]), {"text": DONE}],
+        DECLINED: [look_around(), {"text": "I can", "declined": "cyber"}],
+        BROKEN_OFF: [*({**look_around(), "breaks_off_first": 1} for _ in range(6)), {"text": DONE}],
     }  # fmt: skip
 
 
@@ -94,6 +102,7 @@ def scripts(correct, wrong, partial, document=None):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     script, numbers, failures, lock = [], itertools.count(1), {}, threading.Lock()
+    recorded = None  # where to keep the agent's latest request
 
     def log_message(self, *args):
         pass
@@ -120,11 +129,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(529, {"type": "error", "error": error})
         if self.path.startswith("/v1/messages/count_tokens"):
             return self.answer(200, {"input_tokens": prompt_tokens})
+        if self.recorded and self.headers.get("x-claude-code-request-class", "main") == "main":
+            record = json.dumps({"headers": dict(self.headers), "body": body})
+            self.recorded.write_text(record, encoding="utf-8")
         if step.get("hang"):
             time.sleep(3600)
-        self.stream(body, step, number, prompt_tokens, turn)
+        self.reply(body, step, number, prompt_tokens, turn, breaks_off=failed < step.get("breaks_off_first", 0))
 
-    def stream(self, body, step, number, prompt_tokens, turn):
+    def reply(self, body, step, number, prompt_tokens, turn, breaks_off):
         blocks = [{"type": "text", "text": step["text"]}] if "text" in step else [
             {"type": "tool_use", "id": f"toolu_{number}_{index}", "name": name, "input": arguments}
             for index, (name, arguments) in enumerate(step["tools"])
@@ -139,11 +151,24 @@ class Handler(BaseHTTPRequestHandler):
             "output_tokens": 1,
         }
         message = {"id": f"msg_{number}", "type": "message", "role": "assistant", "model": body["model"], "content": []}
+        end = {"stop_reason": "end_turn" if "text" in step else "tool_use", "stop_sequence": None}
+        if category := step.get("declined"):
+            end = {"stop_reason": "refusal", "stop_sequence": None}
+            end["stop_details"] = {"type": "refusal", "category": category, "explanation": "Declined (scripted)"}
+        tokens = step.get("output_tokens") or max(len(json.dumps(blocks)) // 4, 20)
+        if not body.get("stream"):  # Claude Code asks this way after a stream has ended with an error
+            usage["output_tokens"] = tokens
+            return self.answer(200, {**message, "content": blocks, **end, "usage": usage})
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.send_header("connection", "close")
         self.end_headers()
         self.event("message_start", message={**message, "stop_reason": None, "stop_sequence": None, "usage": usage})
+        if breaks_off:  # in one of the two ways it can happen
+            if turn % 2:
+                self.event("error", error={"type": "overloaded_error", "message": "Overloaded (scripted)"})
+            self.close_connection = True
+            return
         for index, block in enumerate(blocks):
             if block["type"] == "text":
                 start, delta = {**block, "text": ""}, {"type": "text_delta", "text": block["text"]}
@@ -153,11 +178,7 @@ class Handler(BaseHTTPRequestHandler):
             self.event("content_block_start", index=index, content_block=start)
             self.event("content_block_delta", index=index, delta=delta)
             self.event("content_block_stop", index=index)
-        reason = "end_turn" if "text" in step else "tool_use"
-        tokens = step.get("output_tokens") or max(len(json.dumps(blocks)) // 4, 20)
-        self.event(
-            "message_delta", delta={"stop_reason": reason, "stop_sequence": None}, usage={"output_tokens": tokens}
-        )
+        self.event("message_delta", delta=end, usage={"output_tokens": tokens})
         self.event("message_stop")
         self.close_connection = True
 
@@ -169,6 +190,9 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     with open(sys.argv[1], encoding="utf-8") as file:
         Handler.script = json.load(file)
+    if len(sys.argv) > 2:
+        Path(sys.argv[2]).mkdir()
+        Handler.recorded = Path(sys.argv[2]) / "request.json"
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 
 

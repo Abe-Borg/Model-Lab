@@ -71,7 +71,9 @@ class FakeApi:
                 else:
                     api.answer(self)
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        # With room for only 5 waiting connections, which is the default, it now and then turned one of 24 away.
+        server = type("Server", (ThreadingHTTPServer,), {"request_queue_size": 64})
+        self.server = server(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server.server_port}"
@@ -454,11 +456,138 @@ def test_ends_the_trial_when_another_model_answers(api):
     assert client.account()["stopped"]["reason"] == "treatment"
 
 
+# --- When the model declines -------------------------------------------------------------------------
+
+DECLINED = {"type": "refusal", "category": "cyber", "explanation": "This could enable cyber harm."}
+REFUSAL = {
+    "type": "message_delta",
+    "delta": {"stop_reason": "refusal", "stop_details": DECLINED},
+    "usage": {"output_tokens": 200},
+}
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_another_model_is_never_called_after_a_refusal_and_that_is_no_mistake_of_the_experiment(api, streaming):
+    message = {"model": "claude-opus-5-6", "stop_reason": "refusal", "stop_details": DECLINED,
+               "usage": {**USAGE, "output_tokens": 200}}  # fmt: skip
+    api.answer = lambda handler: (
+        api.stream(handler, sse(start(), TEXT, REFUSAL, STOP)) if streaming else api.json(handler, 200, message)
+    )
+    client = Client(api)
+    assert client.post(request(stream=streaming))[0].status == 200
+    assert client.post(request(stream=streaming))[0].status == 200  # Claude Code first tries the same model again
+    assert client.post(request(model="claude-opus-4-8"))[0].status == 402  # and then another one
+    assert client.post()[0].status == 402  # which ends the trial
+    assert len(api.calls) == 2
+    totals = client.account(2)
+    assert totals["upper_usd"] == totals["measured_usd"] == pytest.approx(2 * USAGE_COST)  # refusals are paid for
+    assert totals["stopped"]["reason"] == "refusal"
+    assert totals["stopped"]["message"] == (
+        "the model declined a request (cyber), and Claude Code asked claude-opus-4-8 instead"
+    )
+    assert [call["stop_details"] for call in totals["calls"]] == [DECLINED] * 2
+
+
+@pytest.mark.parametrize("details", [None, {"category": None}, "cyber"])
+def test_a_refusal_needs_no_explanation(api, details):
+    end = {**REFUSAL, "delta": {"stop_reason": "refusal", "stop_details": details}}
+    api.answer = lambda handler: api.stream(handler, sse(start(), end, STOP))
+    client = Client(api)
+    client.post()
+    client.post(request(model="claude-opus-4-8"))
+    stopped = client.account()["stopped"]
+    assert stopped["message"] == "the model declined a request, and Claude Code asked claude-opus-4-8 instead"
+
+
+def test_a_refusal_that_was_overcome_excuses_no_other_model(api):
+    client = Client(api)
+    api.answer = lambda handler: api.stream(handler, sse(start(), REFUSAL, STOP))
+    client.post()
+    api.answer = lambda handler: api.stream(handler, GOOD)
+    client.post()
+    assert client.post(request(model="claude-opus-4-8"))[0].status == 402
+    assert client.account(2)["stopped"]["reason"] == "treatment"
+
+
+def test_a_refused_side_request_does_not_excuse_another_model(api):
+    client = Client(api)
+    api.answer = lambda handler: api.stream(handler, sse(start(), REFUSAL, STOP))
+    client.post(**{"x-claude-code-request-class": "auxiliary"})
+    client.post(request(model="claude-opus-4-8"))
+    assert client.account()["stopped"]["reason"] == "treatment"
+
+
 def test_us_only_inference_costs_more(api):
     api.answer = lambda handler: api.stream(handler, sse(start(usage={**USAGE, "inference_geo": "us"}), END, STOP))
     client = Client(api)
     client.post()
     assert client.account()["measured_usd"] == pytest.approx(USAGE_COST * 1.1)
+
+
+# --- Whose doing it was ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "answer, outcome",
+    [
+        (lambda handler: FakeApi.json(handler, 529, OVERLOADED), "rejected"),
+        (hang_up, "lost"),
+        (lambda handler: FakeApi.stream(handler, sse(start(), TEXT)), "cut"),
+        (lambda handler: FakeApi.stream(handler, sse(start(), {"type": "error", "error": {}})), "cut"),
+    ],
+    ids=["an error", "no answer", "a broken stream", "an error in a stream"],
+)
+def test_the_log_says_when_a_call_failed_through_the_api(api, answer, outcome):
+    api.answer = answer
+    client = Client(api)
+    client.post()
+    [call] = client.account()["calls"]
+    assert (call["outcome"], call["broken_by"]) == (outcome, "api")
+
+
+def test_hanging_up_after_an_error_does_not_make_it_the_agents(api):
+    broken = sse(start(), {"type": "error", "error": {"type": "overloaded_error"}})
+    api.answer = lambda handler: api.stream(handler, broken + b": and then nothing", pause=2)
+    client = Client(api)
+    connection = client.send()
+    response, data = connection.getresponse(), b""
+    while b"overloaded_error" not in data:
+        data += response.read1()
+    connection.sock.shutdown(gw.socket.SHUT_RDWR)
+    [call] = client.account()["calls"]
+    assert (call["outcome"], call["broken_by"]) == ("cut", "api")
+
+
+def test_the_budget_stop_says_how_much_was_missing(api):
+    client = Client(api, limit_usd=0.04)
+    client.post()
+    client.post()
+    stopped = client.account()["stopped"]
+    assert stopped["left_usd"] == pytest.approx(0.04 - USAGE_COST) and stopped["needed_usd"] > stopped["left_usd"]
+
+
+@pytest.mark.parametrize("answering", [True, False])
+@pytest.mark.parametrize("patience, broken_by", [(240, "agent"), (0.5, "api")])
+def test_a_call_ends_when_the_agent_gives_up_on_it(api, monkeypatch, answering, patience, broken_by):
+    """After a long silence the agent is right to give up. Either way the call counts, and its money is not held."""
+    monkeypatch.setattr(gw, "SILENCE_IS_FAILURE_SECONDS", patience)
+    api.answer = (lambda handler: api.stream(handler, GOOD, pause=4)) if answering else (lambda handler: time.sleep(4))
+    client = Client(api)
+    connection, began = client.send(), time.monotonic()
+    if answering:
+        assert connection.getresponse().read1()
+    time.sleep(1)
+    connection.sock.shutdown(gw.socket.SHUT_RDWR)
+    connection.close()
+    totals = client.account()
+    [call] = totals["calls"]
+    if sys.platform != "win32":  # where the API has to end the call; see check_that_it_was_cut
+        assert time.monotonic() - began < 3
+    assert (call["outcome"], call["broken_by"]) == ("cut" if answering else "lost", broken_by)
+    assert client.gateway.ledger.reserved == {}
+    assert totals["upper_usd"] == pytest.approx(
+        (40 + 5000 + 1000 + 1000 * 20) / 1e6 if answering else call["reserved_usd"]
+    )
 
 
 def finish_during_a_call(api, client, answering, patience=2):
@@ -565,16 +694,28 @@ def test_the_process_ends_with_modellab_or_at_its_deadline(api, how):
     )
 
 
-def test_one_free_call_shows_whether_the_api_can_be_used(api):
-    process = run_gateway(api, "test")
+def test_one_free_call_shows_whether_the_api_can_count_what_the_agent_sends(api):
+    edits = {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}
+    body = {**READ_A_PAGE, "context_management": edits, "metadata": {"user_id": "u"}}
+    headers = {"anthropic-beta": "effort-2025-11-24", "anthropic-version": "2023-06-01", "X-Api-Key": "rehearsal"}
+    example = {"headers": {**headers, "Host": "model:8081", "Content-Length": "9999"}, "body": body}
+    process = run_gateway(api, "test", example=example)
     assert json.loads(process.communicate()[0]) == {
         "event": "counted",
         "at": pytest.approx(0, abs=5),
         "prompt_tokens": 100,
     }
-    [(path, headers, body)] = api.requests
-    assert path == "/v1/messages/count_tokens" and headers["x-api-key"] == "sk-real-key"
+    [(path, sent, counted)] = api.requests
+    assert path == "/v1/messages/count_tokens" and sent["x-api-key"] == "sk-real-key"
+    assert "rehearsal" not in str(sent) and sent["anthropic-beta"] == headers["anthropic-beta"]
+
+    # The same as in a trial, where the agent sends that request and the gateway needs a count for it.
+    client = Client(api)
+    assert client.post(body, **headers)[0].status == 200
+    in_a_trial = api.requests[1]
+    assert (in_a_trial[0], in_a_trial[2]) == (path, counted)
+    assert in_a_trial[1]["anthropic-beta"] == sent["anthropic-beta"]
 
     api.count = None
-    answer = json.loads(run_gateway(api, "test").communicate()[0])
+    answer = json.loads(run_gateway(api, "test", example=example).communicate()[0])
     assert answer["event"] == "count_failed" and answer["status"] == 400

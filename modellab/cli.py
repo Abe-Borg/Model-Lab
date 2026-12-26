@@ -176,11 +176,15 @@ def run(args):
     current = runner.Run(
         experiment, lock, run_folder(experiment, "paid"), access=access, authorized_usd=args.authorize_usd
     )
-    print("Testing the way to the model API with one free call")
-    if problem := containers.try_gateway(current.settings(current.trials[0], "test")):
-        if "CERTIFICATE_VERIFY_FAILED" in problem:
-            problem += ". If your network inspects HTTPS traffic, set MODELLAB_CA_FILE to its root certificate"
-        raise ModelLabError(f"the model API cannot be used: {problem}")
+    print("Recording what Claude Code sends, with a script as the model")
+    examples = runner.Run(experiment, lock, current.folder, rehearsal=True).examples(prepared["agent"])
+    print("Testing the way to the model API: it counts the tokens of these requests, which is free")
+    for arm, example in zip(experiment.arms, examples, strict=True):
+        settings = current.settings({"effort": arm.effort}, "test")
+        if problem := containers.try_gateway({**settings, "example": example}):
+            if "CERTIFICATE_VERIFY_FAILED" in problem:
+                problem += ". If your network inspects HTTPS traffic, set MODELLAB_CA_FILE to its root certificate"
+            raise ModelLabError(f"the model API cannot be used: {problem}")
     return execute(current, prepared)
 
 

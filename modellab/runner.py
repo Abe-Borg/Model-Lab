@@ -8,6 +8,7 @@ verdict) are kept apart: an agent can finish and be wrong, or run out of time wi
 import datetime
 import itertools
 import json
+import math
 import platform
 import random
 import re
@@ -15,6 +16,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from collections import Counter
@@ -34,16 +36,22 @@ STATES = {
     "budget_stop": "Stopped: the next model call might not have fitted the spending limit",
     "turn_limit": "Stopped: the limit on turns was reached",
     "agent_error": "The agent ended with an error",
-    "api_error": "The model API refused or failed",
+    "api_error": "The model API refused or failed, or calls that it broke off used up the money or time",
+    "model_refusal": "The model declined the task, and Claude Code turned to another model or gave up",
     "metering_stop": "Stopped: spending could not be measured or bounded",
     "treatment_error": "Stopped: the calls were not the model and effort under test",
-    "infrastructure_error": "ModelLab or Docker failed",
+    "infrastructure_error": "ModelLab or Docker failed, or Claude Code never got to call the model",
     "interrupted": "ModelLab was stopped while the trial was running",
     "not_started": "Planned, but never started",
     "running": "Was running when this was written",
 }
-# These say nothing about the agent, so they are shown but not counted for or against it.
-NOT_THE_AGENT = {"api_error", "metering_stop", "treatment_error", "infrastructure_error", "interrupted", "not_started"}
+# These say nothing about the agent's work, so they are shown but not counted for or against it.
+NOT_THE_AGENT = {
+    "api_error", "model_refusal", "metering_stop", "treatment_error", "infrastructure_error", "interrupted",
+    "not_started",
+}  # fmt: skip
+# If failed model calls took up more of a trial's time than this, running out of time is not the agent's doing.
+TIME_THAT_MAY_BE_LOST = 0.1
 
 
 def now():
@@ -77,25 +85,61 @@ def printable(text):
 
 
 def end_state(ended, spending, agent):
-    """Decide how a trial ended, as (state, detail). What stopped it comes before what it reported."""
-    stopped = spending["stopped"] or {}
+    """Decide how a trial ended, as (state, detail). What stopped it comes before what it reported.
+
+    The agent answers for how it used its money and time, but not for what the model API's failures took of them.
+    """
+    calls, stopped = spending["calls"], spending["stopped"] or {}
     reason, message = stopped.get("reason"), stopped.get("message", "")
+    last = next((call for call in reversed(calls) if call["request_class"] == "main"), {})
+    memory = ", out of memory" if ended.out_of_memory else ""
+    exit_code = f"exit code {ended.exit_code}{memory}"
+    reported = f"status {agent['api_error_status']}: {agent['final_message'][:300]}"
     if reason == "treatment":
         return "treatment_error", message
+    if reason == "refusal":
+        return "model_refusal", message
     if reason in ("metering", "unpriceable"):
         return "metering_stop", message
+    if not any(call.get("served_model") for call in calls):
+        if not calls and (reason or agent["api_error_status"] is None):
+            return "infrastructure_error", f"Claude Code never got to call the model: {message or exit_code}"
+        why = reported if agent["api_error_status"] is not None and not reason else message or exit_code
+        return "api_error", f"the model never answered: {why}"
     if ended.timed_out or reason == "deadline":
-        return "timeout", f"{ended.seconds:.0f} s"
+        lost, detail = seconds_lost(calls), f"{ended.seconds:.0f} s"
+        if lost >= 1:
+            detail += f", {lost:.0f} s of them lost to failed calls to the model API"
+        return "api_error" if lost > TIME_THAT_MAY_BE_LOST * ended.seconds else "timeout", detail
     if reason == "budget":
+        failed = [call["upper_usd"] for call in calls if call.get("broken_by") == "api" and call["upper_usd"]]
+        if failed and stopped.get("needed_usd", math.inf) <= stopped.get("left_usd", 0) + sum(failed):
+            what = f"{len(failed)} model calls that broke off had" if len(failed) > 1 else "a call that broke off has"
+            return "api_error", f"{message}, because {what} to be counted at up to ${sum(failed):.2f}"
         return "budget_stop", message
     if agent["ending"] in ("max_turns", "error_max_turns"):
         return "turn_limit", f"{agent['turns']} turns"
+    if last.get("stop_reason") == "refusal":
+        return "model_refusal", f"the model declined a request, and Claude Code ended ({exit_code})"
     if ended.exit_code == 0 and agent["finished"] and not agent["error"]:
         return "completed", ""
     if agent["api_error_status"] is not None:
-        return "api_error", f"status {agent['api_error_status']}: {agent['final_message'][:300]}"
-    memory = ", out of memory" if ended.out_of_memory else ""
-    return "agent_error", f"exit code {ended.exit_code}{memory}" + ("" if agent["finished"] else ", no final report")
+        return "api_error", reported
+    if last.get("broken_by") == "api":
+        return "api_error", f"the last call to the model API broke off: {agent['final_message'][:300] or exit_code}"
+    return "agent_error", exit_code + ("" if agent["finished"] else ", no final report")
+
+
+def seconds_lost(calls):
+    """How long an agent spent on calls that failed through the API, and on waiting to repeat them."""
+    starts = [call["at"] - call.get("seconds", 0) for call in calls]
+    lost = until = 0.0
+    for number, call in enumerate(calls):
+        if call.get("broken_by") == "api":
+            begin = max(starts[number], until)
+            until = max(call["at"], until, *starts[number + 1 : number + 2])
+            lost += until - begin
+    return lost
 
 
 def treatment(spending, trial, model):
@@ -204,9 +248,7 @@ class Run:
                 "version": experiment.harness_version,
                 "model": experiment.model,
                 "commands": {arm.name: self.command(arm.effort) for arm in experiment.arms},
-                "environment": claude_code.environment(
-                    token="(one per trial)", max_output_tokens=experiment.max_output_tokens
-                ),
+                "environment": self.agent_environment("(one per trial)"),
             },
             "images": {"environment": environment, "agent": agent, "gateway": containers.GATEWAY_IMAGE},
             "host": {**host, "platform": platform.platform(), "python": platform.python_version()},
@@ -230,6 +272,9 @@ class Run:
         return claude_code.command(
             model=self.experiment.model, effort=effort, tools=self.benchmark.tools, turns=self.benchmark.limits.turns
         )
+
+    def agent_environment(self, token):
+        return claude_code.environment(token=token, max_output_tokens=self.experiment.max_output_tokens)
 
     def save(self, trial, **news):
         trial.update(news)
@@ -286,8 +331,14 @@ class Run:
         """Whether the trials after this one would be wasted or unsafe."""
         if trial["state"] in ("treatment_error", "metering_stop", "infrastructure_error"):
             return f"{trial['id']} ended with {trial['state']}: {trial['detail']}"
-        if trial["state"] == "api_error" and trial["agent"]["api_error_status"] not in PASSING_API_TROUBLE:
-            return f"the model API refused {trial['id']}: {trial['detail']}"
+        if trial["state"] == "api_error":
+            status = trial["agent"]["api_error_status"]
+            # A refusal by the gateway only ended this trial. Without a status, the connection failed, which passes.
+            if status is not None and status not in PASSING_API_TROUBLE and not trial["spending"]["refused"]:
+                return f"the model API refused {trial['id']}: {trial['detail']}"
+        declined = [other["id"] for other in self.trials if other["state"] == "model_refusal"]
+        if trial["state"] == "model_refusal" and len(declined) > 1:
+            return f"the model declined the task in {' and '.join(declined)}, so it may well do so again"
         return None
 
     def open_containers(self, trial):
@@ -296,7 +347,7 @@ class Run:
         if self.rehearsal:
             steps = json.dumps(self.scripts()[trial["behaviour"]]).encode("utf-8")
             files = {"scripted_model.py": (HERE / "scripted_model.py").read_bytes(), "script.json": steps}
-            script = files, ["python", "-B", "scripted_model.py", "script.json"]
+            script = files, ["python", "-B", "scripted_model.py", "script.json", scripted_model.RECORDED]
         return containers.TrialContainers(
             agent_image=self.agent_image["tag"], cpus=self.benchmark.cpus, memory_mb=self.benchmark.memory_mb,
             scripted_model=script,
@@ -334,6 +385,31 @@ class Run:
             "prices": self.prices,
         }
 
+    def examples(self, agent_image):
+        """One request for each arm, as Claude Code really sends it once it has opened a document.
+
+        A script plays the model, so this costs nothing. From such a request on, no call can be made unless the
+        API counts its tokens. That makes it the right one to try before any money is spent; see cli.run.
+        """
+        if not self.rehearsal:
+            raise ModelLabError("only a rehearsal can record requests, because it cannot reach the real API")
+        self.agent_image, requests = agent_image, []
+        for arm in self.experiment.arms:
+            token, events = secrets.token_urlsafe(24), []
+            trial = {"effort": arm.effort, "behaviour": scripted_model.EXAMPLE}
+            with self.open_containers(trial) as stage, tempfile.TemporaryDirectory() as folder:
+                stream = Path(folder) / "agent-events.jsonl"
+                stage.start_gateway(self.settings(trial, token), events.append)
+                stage.prepare_agent(self.fixture, self.command(arm.effort), self.agent_environment(token))
+                ended = stage.run_agent(self.prompt, 120, stream, Path(folder) / "agent-errors.txt")
+                stage.stop_gateway()
+                state, detail = end_state(ended, budget.account(events), claude_code.read_events(stream))
+                if state != "completed":
+                    problem = printable(f"{state}: {detail}")
+                    raise ModelLabError(f"Claude Code does not work with effort {arm.effort} ({problem})")
+                requests.append(stage.recorded_request())
+        return requests
+
     def run_trial(self, trial, label):
         folder = self.folder / "trials" / trial["id"]
         self.save(trial, state="running", started_at=now(), limit_usd=self.benchmark.limits.usd)
@@ -357,7 +433,7 @@ class Run:
                 trial["input"] = stage.prepare_agent(
                     self.fixture,
                     self.command(trial["effort"]),
-                    claude_code.environment(token=token, max_output_tokens=self.experiment.max_output_tokens),
+                    self.agent_environment(token),
                 )
                 if trial["input"] != self.lock["parts"]["fixture"]:
                     raise ModelLabError("the project in the container is not the frozen fixture")
